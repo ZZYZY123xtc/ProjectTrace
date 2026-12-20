@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProjectTrace · 科研溯源</title><link rel="stylesheet" href="/style.css">
+<header><nav><b><i>⌘</i> ProjectTrace</b><span id="project">正在读取项目…</span><small>●  本地只读</small><button id="refresh">↻ 刷新</button></nav></header>
+<main>
+<section class="hero"><div class="eyebrow">PROJECTTRACE　 /　 RESEARCH WORKSPACE</div>
+<h1>科研溯源工作台</h1>
+<form><input id="q" required maxlength="500" aria-label="调查问题" placeholder="例如，周报里的 8 个样本来自哪次任务？">
+<select id="mode" aria-label="运行模式"><option value="offline">离线浏览</option></select><button class="primary" id="run">开始调查 ↗</button></form>
+<div id="presets"></div><div id="notice" role="status"></div></section>
+<section id="answer" hidden><div class="bar"><h2>调查报告</h2><button id="md">下载 Markdown</button><button id="json">下载 JSON</button><button id="close">收起</button></div>
+<div id="trail"></div><div id="stats"></div><pre id="body"></pre></section>
+<div class="grid"><section><div class="bar"><h2>Slurm 任务</h2><select id="filter" aria-label="筛选任务"><option>全部</option><option>调度成功</option><option>失败</option><option>冲突</option><option>未知</option></select></div>
+<div id="counts"></div><div id="list"></div></section>
+<section><div class="bar"><h2 id="title">数据血缘</h2><button id="inspect">调查此任务 ↗</button></div>
+<div id="flow"></div><div id="detail"></div>
+<details><summary id="summary">来源证据</summary><div id="sources"></div></details></section></div>
+<footer>ProjectTrace　·　仅分析已有记录，不执行科研脚本。调查报告保存至工具的 output 目录。</footer>
+</main><script src="/app.js"></script></html>
