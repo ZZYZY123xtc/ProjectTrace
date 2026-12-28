@@ -4,6 +4,7 @@ import json
 import re
 import project_files
 import lineage
+import deliveries
 
 
 def file_summary(observation):
@@ -102,6 +103,9 @@ def delivery_summary(ctx):
             ids = [item for item in delivery["evidence_ids"] if item in ctx["evidence"]]
             citations = " ".join(f"[{item}]" for item in ids[:8])
             lines.append(f"- {role} 已交付：{delivery['summary']} {citations}".rstrip())
+            for finding in delivery.get("findings", []):
+                sources = " ".join(f"[{key}]" for key in finding["evidence_ids"] if key in ctx["evidence"])
+                lines.append(f"  {finding['kind']}：{finding['conclusion']} {sources}")
             for record in delivery["records"]:
                 findings = result_findings(record)
                 if findings:
@@ -123,7 +127,7 @@ def partial_delivery(ctx, role, reason):
                if obs["role"] == role and obs["result"]["ok"]]
     ids = list(dict.fromkeys(item for record in records for item in record["evidence_ids"]))[:40]
     findings = [line for record in records for line in result_findings(record)]
-    summary = " ".join(dict.fromkeys(findings)) or f"已取得 {len(records)} 次工具观察，尚未形成完整结论"
+    summary = deliveries.summary(ctx, role) or " ".join(dict.fromkeys(findings)) or f"已取得 {len(records)} 次工具观察，尚未形成完整结论"
     return {"summary": project_files.redact(summary)[:1800], "evidence_ids": ids,
             "gaps": [reason + "；本次为部分交付，未核验部分不能视为完成"]}
 

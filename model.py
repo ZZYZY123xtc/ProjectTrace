@@ -10,6 +10,7 @@ from swarm import Swarm
 from swarm.util import function_to_json
 import agents
 import agent_state
+import deliveries
 import model_messages
 from settings import read_settings
 from events import ClientDisconnected, event_sink
@@ -177,6 +178,8 @@ class RequestSwarm(Swarm):
             params["required"] = [key for key in params["required"] if key != "context_variables"]
             if function["function"]["name"] == "plan_checks":
                 params["properties"]["checks"]["items"] = agent_state.check_items_schema()
+            if "findings" in params["properties"]:
+                params["properties"]["findings"]["items"] = deliveries.finding_schema()
             for name in ("evidence_ids", "gaps"):
                 field = params["properties"].get(name)
                 if field and field.get("type") == "array":
@@ -249,7 +252,8 @@ class Model:
 
     def decide(self, agent, history, ctx):
         """使用真实观察继续调查，自主选择相对路径、任务号与回答内容。"""
-        return self.ask(agent, model_messages.prepare(history, ctx), allow_retry=not ctx.get("closing", False))
+        return self.ask(agent, model_messages.prepare(history, ctx),
+                        allow_retry=not (ctx.get("closing") or ctx.get("summarizing")))
 
     def run(self, root, question):
         """同一个实例将事件出口传入官方 Swarm，并保留中断时的真实用量。"""

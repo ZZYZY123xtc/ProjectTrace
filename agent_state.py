@@ -11,6 +11,8 @@ def start(root, question, mode, steps):
                 "task": [], "code": [], "runs": [], "trace": [],
                 "assignment_start": 0, "handoffs_left": 8, "returns_left": 1, "mode": mode,
                 "assignment_steps_left": 4, "reserve_summary": steps >= 4, "closing": False,
+                "summarizing": False, "summary_attempted": False, "no_progress_rounds": 0,
+                "last_progress": None, "findings": [],
                 "budget_limited": False,
                 "checks": [],
                 "decision_limit": steps,

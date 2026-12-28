@@ -12,6 +12,7 @@ import agent_state
 import model_messages
 import tools
 import report
+import deliveries
 from events import ClientDisconnected, event_sink
 
 
@@ -21,10 +22,16 @@ def guard(agent, name, args, ctx):
         return "工具参数必须是对象"
     if agent.name == "Manager" and ctx.get("closing"):
         return "已进入收尾阶段，请直接汇总已交付结论与缺口，不再调用工具或派单"
+    if agent.name != "Manager" and ctx.get("summarizing") and name != "transfer_to_manager":
+        return "已进入成果整理阶段，停止搜索；请用 transfer_to_manager 一并提交 findings、摘要和缺口"
     if name not in [fn.__name__ for fn in agent.functions]:
         return "工具或交接未授权"
     if name == "plan_checks":
         return agent_state.validate_checks(ctx, args)
+    if name == "record_findings":
+        if set(args) != {"findings"} or not args["findings"]:
+            return "仅接受 findings 参数"
+        return deliveries.validate_findings(ctx, agent.name, args["findings"])
     if not name.startswith("transfer_to_"):
         try:
             clean = tools.validate(agent.name, name, args)
@@ -53,8 +60,8 @@ def guard(agent, name, args, ctx):
         if ctx["handoffs_left"] < 2:
             return "剩余交接不足以派出并交回"
     else:
-        if set(args) != {"summary", "evidence_ids", "gaps"}:
-            return "交付必须且只能包含 summary、evidence_ids、gaps"
+        if not {"summary", "evidence_ids", "gaps"}.issubset(args) or set(args) - {"summary", "evidence_ids", "gaps", "findings"}:
+            return "交付必须包含 summary、evidence_ids、gaps；可附加 findings"
         if type(args["summary"]) is not str or not args["summary"].strip() or len(args["summary"]) > 2000:
             return "交付摘要必须为有限非空文本"
         for key in ("evidence_ids", "gaps"):
@@ -71,6 +78,7 @@ def guard(agent, name, args, ctx):
             return "不能提交未由本岗取得的证据编号"
         if not args["evidence_ids"] and not any(v.strip() for v in args["gaps"]):
             return "没有证据时必须明确缺证"
+        return deliveries.validate_delivery(ctx, agent.name, args)
     return ""
 
 
@@ -100,7 +108,15 @@ class ProjectSwarm(Swarm):
         action = agent_state.next_action(ctx)
         checked = bool(ctx.get("checks")) and all(item["status"] == "已核实" for item in ctx["checks"])
         ctx["closing"] = action == "answer" and agent.name == "Manager"
-        return_early = agent.name != "Manager" and (action == "answer" or ctx.get("assignment_steps_left", 4) <= 0)
+        specialist = agent.name != "Manager"
+        progress = len([row for row in deliveries.current(ctx, agent.name) if row["kind"] != "unknown"])
+        if specialist and ctx.get("last_progress") is not None:
+            ctx["no_progress_rounds"] = ctx.get("no_progress_rounds", 0) + 1 if progress <= ctx["last_progress"] else 0
+        ctx["last_progress"] = progress if specialist else None
+        ctx["summarizing"] = bool(specialist and (
+            ctx.get("assignment_steps_left", 4) <= 0 or ctx.get("no_progress_rounds", 0) >= 2
+            or (ctx.get("reserve_summary") and ctx["decisions_left"] <= 2)))
+        return_early = specialist and (action == "answer" or ctx.get("summary_attempted"))
         if ctx["decisions_left"] <= 0:
             ctx["stop"] = "决策预算已耗尽（达到次数上限），调查未完成"
             self.events.emit(agent.name, "budget", "exhausted", summary=ctx["stop"])
@@ -112,7 +128,7 @@ class ProjectSwarm(Swarm):
                 message = ChatCompletionMessage(role="assistant", content=ctx["answer"])
         elif return_early:
             reason = "原问题清单已核实" if checked else (
-                "为 Manager 预留最后一次汇总决策" if action == "answer" else "本次派单的 4 次决策预算已用完")
+                "为 Manager 预留最后一次汇总决策" if action == "answer" else "成果整理未能有效交付，使用已保存成果")
             ctx["budget_limited"] = not checked or ctx.get("budget_limited", False)
             self.events.emit(agent.name, "closing" if checked else "budget",
                              "completed" if checked else "exhausted", summary=reason + "，交回已取得成果")
@@ -123,8 +139,18 @@ class ProjectSwarm(Swarm):
         else:
             ctx["decisions_left"] -= 1
             if agent.name != "Manager":
-                ctx["assignment_steps_left"] -= 1
+                if ctx["summarizing"]:
+                    ctx["summary_attempted"] = True
+                else:
+                    ctx["assignment_steps_left"] -= 1
             request_agent = agent
+            if ctx["summarizing"]:
+                request_agent = copy(agent)
+                request_agent.functions = [agents.transfer_to_manager]
+                request_agent.instructions = (agent.instructions +
+                    "现在进行一次成果整理，停止搜索。请仅用 transfer_to_manager 提交本任务的具体结论、"
+                    "findings、证据编号与尚缺材料；不能以工具次数代替成果，不能从静态输出推断实际成功。")
+                self.events.emit(agent.name, "closing", "started", summary="停止搜索，整理本岗成果后交回")
             if ctx["closing"]:
                 request_agent = copy(agent)
                 request_agent.functions = []
@@ -147,6 +173,13 @@ class ProjectSwarm(Swarm):
                     self.batch_error = ""
                     return SimpleNamespace(choices=[SimpleNamespace(message=ChatCompletionMessage(
                         role="assistant", content=ctx["answer"]))])
+                if ctx["summarizing"]:
+                    ctx["budget_limited"] = True
+                    ctx["failure"] = getattr(error, "detail", {})
+                    message = model_messages.tool_message("transfer_to_manager",
+                        report.partial_delivery(ctx, agent.name, "成果整理请求失败，保留已保存发现"), len(history))
+                    self.batch_error = ""
+                    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
                 raise
             self.events.emit(agent.name, "decision", "completed",
                              ms=(time.perf_counter() - begin) * 1000, summary="已收到本次决策")
@@ -242,6 +275,9 @@ class ProjectSwarm(Swarm):
                 if agent.name == "Manager":
                     ctx["assignment_start"] = len(ctx["observations"])
                     ctx["assignment_steps_left"] = 4
+                    ctx["summary_attempted"] = False
+                    ctx["no_progress_rounds"] = 0
+                    ctx["last_progress"] = None
                 result.agent = partial.agent
                 ctx["history"].append({"role": agent.name, "action": "handoff",
                     "target": partial.agent.name, "evidence_ids": [], "ms": 0})
@@ -255,6 +291,7 @@ def tool_summary(ctx, role, name, args):
     """只展示已授权、已解析的相对路径或数字任务号，不发送完整参数与正文。"""
     labels = {"read_file": "读取文本片段", "inspect_script": "检查静态代码",
               "plan_checks": "登记原问题核验清单",
+              "record_findings": "保存本岗分析成果",
               "inspect_job": "核对任务记录", "inspect_runs": "审计运行记录",
               "search_text": "检索本岗文本", "search_files": "检索文件属性",
               "list_directory": "浏览目录元数据", "compare_versions": "核对版本快照",

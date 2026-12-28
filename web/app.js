@@ -106,7 +106,7 @@ function receiver() {
       $("record").open = true;
     }
     $("completed").textContent = "已完成 " + completed + " 次工具调用";
-    const labels = {decision: "决策", model_request: "模型请求", tool: "工具", handoff: "交接", budget: "预算", result: "结果", error: "中断"};
+    const labels = {decision: "决策", model_request: "模型请求", tool: "工具", handoff: "交接", budget: "预算", closing: "成果整理", result: "结果", error: "中断"};
     const states = {started: "开始", completed: "完成", failed: "未完成", exhausted: "耗尽"};
     const evidence = event.evidence_ids.length ? " · " + event.evidence_ids.join("、") : "";
     add($("trail"), "li", event.seq + ". " + event.role + " · " + (labels[event.action] || event.action) +

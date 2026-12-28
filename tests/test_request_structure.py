@@ -46,7 +46,7 @@ def check_request(case, body):
         case.assertTrue(set(params["required"]).issubset(params["properties"]))
         for field in params["properties"].values():
             if field["type"] == "array":
-                if tool["function"]["name"] == "plan_checks":
+                if field["items"].get("type") == "object":
                     case.assertEqual(field["items"]["type"], "object")
                     case.assertFalse(field["items"]["additionalProperties"])
                 else:

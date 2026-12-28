@@ -83,7 +83,7 @@ class InvestigationClosingTests(unittest.TestCase):
         # 只限制当前请求的副本，不能污染下一次调查的全局 Agent。
         self.assertTrue(agents.manager_agent.functions)
 
-    def test_assignment_limit_returns_partial_findings_without_extra_model_request(self):
+    def test_assignment_threshold_allows_a_summary_request_before_return(self):
         counts = {"Manager": 0, "Run": 0}
         actions = [("inspect_job", {"job_id": "9"}), ("read_file", {"path": "00-log/9.err"}),
                    ("list_directory", {"path": "00-log"}), ("search_files", {"name": "absent"})]
@@ -92,17 +92,20 @@ class InvestigationClosingTests(unittest.TestCase):
             if agent.name == "Manager":
                 if counts["Manager"] == 1:
                     return "transfer_to_run", {"question": "核验失败", "scope": "."}
-                self.assertIn("4 次决策", ctx["runs"][0]["gaps"][0])
+                self.assertTrue(ctx["runs"][0]["findings"])
                 return answer("仅总结已核验失败，其他部分未完成。")
             self.assertLessEqual(counts["Run"], 4)
+            if ctx["summarizing"]:
+                self.assertEqual([function.__name__ for function in agent.functions], ["transfer_to_manager"])
+                return self.delivery(ctx)
             return actions[counts["Run"] - 1]
         ctx = agent_loop.run(self.root, "核验失败", choose)
         self.assertEqual(counts, {"Manager": 2, "Run": 4})
         self.assertEqual(len(ctx["runs"]), 1)
-        self.assertIn("KeyError", ctx["runs"][0]["summary"])
+        self.assertIn("KeyError", json.dumps(ctx["runs"][0]["findings"]))
         self.assertEqual(ctx["active_agent"], "Manager")
         self.assertEqual(ctx["handoffs_left"], 6)
-        self.assertIn("未完成", ctx["stop"])
+        self.assertIn("调查完成", ctx["stop"])
 
     def test_closing_cannot_dispatch_even_if_provider_ignores_tool_restriction(self):
         number = 0

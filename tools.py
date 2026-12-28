@@ -10,6 +10,7 @@ import jobs
 import scanner
 import tool_actions as actions
 import project_files
+import deliveries
 
 
 # 每项依次为业务函数、用途、必填参数名；通用工具的可选参数在 OPTIONS。
@@ -195,6 +196,7 @@ def call_tool(context, role, name, args):
                                "ms": elapsed, "status": "完成" if result["ok"] else "失败"})
     context.setdefault("observations", []).append({"role": role, "tool": name,
                                                   "arguments": args, "result": result})
+    deliveries.capture(context, role, name, result)
     return result
 
 

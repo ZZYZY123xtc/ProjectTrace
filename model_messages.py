@@ -2,6 +2,7 @@
 import json
 from openai.types.chat import ChatCompletionMessage
 import project_files
+import deliveries as professional_deliveries
 
 
 def tool_message(name, args, number):
@@ -26,6 +27,29 @@ def sanitize(value):
     return value
 
 
+def summary_history(messages, limit=60000):
+    """整理时保留预算内的完整调用批次；省略范围明确告知，原始历史不修改。"""
+    groups = []
+    for message in messages:
+        if message["role"] == "tool" and groups and groups[-1][0]["role"] == "assistant":
+            groups[-1].append(message)
+        else:
+            groups.append([message])
+    selected, used, omitted = [], 0, 0
+    for group in reversed(groups):
+        size = len(json.dumps(group, ensure_ascii=False))
+        if used + size <= limit:
+            selected.append(group)
+            used += size
+        else:
+            omitted += 1
+    output = [message for group in reversed(selected) for message in group]
+    if omitted:
+        output.append({"role": "user", "content": f"整理上下文省略了 {omitted} 个消息批次，完整记录保留本机。"
+                       "请结合持续成果，仅总结可见证据；省略部分不能视为已经核实。"})
+    return output
+
+
 def prepare(history, ctx):
     """本岗保留完整调用配对，跨岗通过任务单和成果传递，不伪造调用参数。"""
     messages = []
@@ -48,12 +72,16 @@ def prepare(history, ctx):
         elif isinstance(message.get("content"), str):
             message["content"] = project_files.redact(message["content"])
         messages.append(message)
+    if ctx.get("summarizing"):
+        messages = summary_history(messages)
     deliveries = {}
     for key in ("code", "runs", "trace"):
         if role not in ("Manager", "Trace"):
             continue
         deliveries[key] = [{field: delivery[field] for field in ("summary", "evidence_ids", "gaps")}
                            for delivery in ctx[key]]
+        for item, delivery in zip(deliveries[key], ctx[key]):
+            item["findings"] = professional_deliveries.visible(delivery.get("findings", []))
         if role == "Trace":
             for item, delivery in zip(deliveries[key], ctx[key]):
                 item["records"] = [{"data": {k: v for k, v in record["data"].items()
@@ -61,10 +89,15 @@ def prepare(history, ctx):
                                     "evidence_ids": record["evidence_ids"]}
                                    for record in delivery["records"]]
     ids = {key for group in deliveries.values() for item in group for key in item["evidence_ids"]}
+    ids.update(key for group in deliveries.values() for item in group
+               for finding in item["findings"] for key in finding["evidence_ids"])
+    if role != "Manager":
+        ids.update(key for item in professional_deliveries.visible(professional_deliveries.current(ctx, role)) for key in item["evidence_ids"])
     sources = {key: ctx["evidence"][key] for key in ids if key in ctx["evidence"]}
     task = ctx["task"][-1] if ctx["task"] and role != "Manager" else None
     messages.append({"role": "user", "content": "本岗任务及已交付成果 " + json.dumps(
         sanitize({"task": task, "deliveries": deliveries, "sources": sources,
+                  "本岗持续成果": professional_deliveries.visible(professional_deliveries.current(ctx, role)) if role != "Manager" else [],
                   "checks": ctx.get("checks", [])}), ensure_ascii=False)})
     if len(json.dumps(messages, ensure_ascii=False)) > 160000:
         raise ValueError("调查消息超过 160000 字符上限，请缩小范围后重新调查")
@@ -73,5 +106,7 @@ def prepare(history, ctx):
               "阶段": "仅汇总已交付成果，直接回答并注明缺口" if ctx.get("closing") else "按需调查，避免可选扩展"}
     if "decision_limit" in ctx:
         budget.update({"总决策": ctx["decision_limit"], "已用决策": ctx["decision_limit"] - ctx["decisions_left"]})
+    if ctx.get("summarizing"):
+        budget["阶段"] = "成果整理：停止搜索，仅用 transfer_to_manager 提交结论、findings 和缺口"
     messages.append({"role": "user", "content": "调查预算 " + json.dumps(budget, ensure_ascii=False)})
     return messages
