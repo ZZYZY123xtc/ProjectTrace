@@ -1,0 +1,10 @@
+CWD=.
+START=2026-01-01T09:00:00
+Rscript scripts/01_prepare.R
+INPUT=data/raw.csv
+OUTPUT=data/prepared.csv
+cc728830871875d88c0308b749a060eb71e819cbd04521b45588f170b7d23bbd  scripts/01_prepare.R
+e818c37a5018aad36c71a23d0ff5424b8dd18b0ab45953b3a20239bc56abc9a2  data/raw.csv
+e818c37a5018aad36c71a23d0ff5424b8dd18b0ab45953b3a20239bc56abc9a2  data/prepared.csv
+EXIT_CODE=0
+END=2026-01-01T09:01:00

@@ -1,0 +1,8 @@
+JOB=73104
+START=2026-01-02T10:30:00
++ python 00_scripts/02_filter.py 01_data/samples.csv 02_results/run_73104/selected.csv
+c850572d7748c9602a771799bdb0edb310a234550403756f24deb64fe744e0b6  00_scripts/02_filter.py
+e818c37a5018aad36c71a23d0ff5424b8dd18b0ab45953b3a20239bc56abc9a2  01_data/samples.csv
+c978bcde9de637294b6ba6d0623bd71019e49180b10fd51680654afcc9affc91  02_results/run_73104/selected.csv
+total=12 kept=8 threshold=4
+END=2026-01-02T10:31:00

@@ -24,12 +24,12 @@ def add_job(graph, job):
         graph["nodes"][node] = {"type": "文件", **item}
         source, target = node, task
         relation = "脚本" if role == "script" else "输入"
-        if role == "output":
+        if role.startswith("output"):
             source, target = task, node
             relation = "输出候选"
             if job["run_status"] == "失败":
                 relation = "失败任务输出候选"
-            elif job["run_status"] == "调度成功" and job["end"] and item["historical"]:
+            elif job["run_status"] in {"调度成功", "确认成功"} and job["end"] and item["historical"]:
                 relation = "历史输出"
         graph["edges"].append({"from": source, "to": target, "relation": relation,
                                "verification": item["status"]})
@@ -72,25 +72,93 @@ def add_reference(graph, name, line, path):
                            "candidates": [edge["from"] for edge in writers]})
 
 
-def build_graph(root):
-    """先构造任务边，再关联报告引用，返回节点、边和解析缺口。"""
+def graph_from_records(tasks, references, dependencies=()):
+    """纯建图：仅使用已读入的记录，不扫描目录、不解析脚本日志。"""
+    graph = {"nodes": {}, "edges": [], "issues": [], "static_dependencies": list(dependencies)}
+    for task in tasks:
+        add_job(graph, task)
+    for dependency in dependencies:
+        source = dependency.get("source_script")
+        target = dependency.get("path") or dependency.get("script")
+        if not source or not target:
+            continue
+        script_node = "static:script:" + source
+        file_node = ("static:script:" if dependency.get("role") == "调用" else "static:path:") + target
+        graph["nodes"][script_node] = {"type": "静态脚本", "path": source}
+        graph["nodes"][file_node] = {"type": "静态脚本" if dependency.get("role") == "调用" else "静态文件候选", "path": target}
+        origin, destination = script_node, file_node
+        if dependency.get("role") == "输入":
+            origin, destination = file_node, script_node
+        graph["edges"].append({"from": origin, "to": destination,
+            "relation": "静态依赖候选", "verification": "源码意图，未核验执行",
+            "line": dependency.get("line"), "uncertain": dependency.get("uncertain", False),
+            "dependency_role": dependency.get("role")})
+    for reference in references:
+        add_reference(graph, reference["report"], reference["line"], reference["path"])
+    return graph
+
+
+def delivered_records(ctx):
+    """只整理各岗已交付数据；与目录读取和脚本解析保持分离。"""
+    tasks, dependencies = {}, []
+    for delivery in ctx.get("runs", []):
+        for result in delivery["records"]:
+            data = result["data"]
+            records = data.get("records", []) + ([data["record"]] if "record" in data else [])
+            for record in records:
+                tasks[record["id"]] = record
+    for delivery in ctx.get("code", []):
+        for result in delivery["records"]:
+            data = result["data"]
+            dependencies.extend({"source_script": data.get("script"), **item}
+                                for item in data.get("items", []))
+    return list(tasks.values()), dependencies
+
+
+def design_relations(dependencies):
+    """返回调用和数据依赖的部分关系，不按名称或时间制造全局顺序。"""
+    relations, outputs = [], {}
+    for item in dependencies:
+        if item.get("role") == "输出" and item.get("path") and item.get("source_script"):
+            outputs.setdefault(item["path"], []).append(item)
+    for item in dependencies:
+        script = item.get("source_script")
+        target = item.get("path") or item.get("script")
+        if not script or not target:
+            continue
+        if item.get("role") == "调用":
+            relations.append({"from": script, "to": target, "relation": "调用候选",
+                              "line": item["line"], "uncertain": item.get("uncertain", False)})
+        elif item.get("role") == "输入":
+            for writer in outputs.get(target, []):
+                if writer["source_script"] == script:
+                    continue
+                relations.append({"from": writer["source_script"], "to": script,
+                                  "via": target, "relation": "数据依赖候选",
+                                  "line": item["line"], "writer_line": writer["line"],
+                                  "uncertain": bool(item.get("uncertain") or writer.get("uncertain"))})
+    return relations
+
+
+def read_records(root):
+    """独立 CLI 的读入入口，Agent Trace 不调用此函数。"""
     root = Path(root).resolve(strict=True)
-    graph = {"nodes": {}, "edges": [], "issues": []}
-    for job in jobs.list_jobs(root):
-        add_job(graph, job)
+    references = []
     for row in scanner.collect(root):
         if row["扩展名"].lower() != ".md":
             continue
-        path = Path(row["绝对路径"])
-        try:
-            if path.resolve(strict=True) != path or not path.is_relative_to(root):
-                raise ValueError("报告路径改变")
-            name = row["相对路径"]
-            for line, target in links(name, read_text(path)):
-                add_reference(graph, name, line, target)
-        except (OSError, ValueError) as error:
-            graph["issues"].append(f"{path} {error}")
-    return graph
+        from project_files import safe_path, text_lines
+        name = row["相对路径"]
+        safe_path(root, name)
+        for line, target in links(name, "\n".join(text_lines(root, name))):
+            references.append({"report": name, "line": line, "path": target})
+    return jobs.list_jobs(root), references
+
+
+def build_graph(root):
+    """保留独立 CLI 的兼容入口。"""
+    tasks, references = read_records(root)
+    return graph_from_records(tasks, references)
 
 
 def main():

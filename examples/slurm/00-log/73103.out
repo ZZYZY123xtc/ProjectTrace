@@ -1,0 +1,8 @@
+JOB=73103
+START=2026-01-02T10:20:00
++ python 00_scripts/02_filter.py 01_data/samples.csv 02_results/shared/selected.csv
+efac5360da586e54be3266627d1a4bc6b97673646689563518e8c60f200c0431  00_scripts/02_filter.py
+e818c37a5018aad36c71a23d0ff5424b8dd18b0ab45953b3a20239bc56abc9a2  01_data/samples.csv
+837007a8b5f984d83c5a99fb05580808c5ee59d26ca77c514ab2c0e51fcd2509  02_results/shared/selected.csv
+total=12 kept=6 threshold=6
+END=2026-01-02T10:21:00

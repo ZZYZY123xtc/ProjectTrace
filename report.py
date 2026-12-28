@@ -3,6 +3,7 @@ import html
 import json
 import re
 import project_files
+import lineage
 
 
 def file_summary(observation):
@@ -51,6 +52,18 @@ def evidence_summary(ctx):
                 failed.append(item)
             else:
                 unknown.append(item)
+        elif obs["tool"] == "inspect_runs":
+            for record in data["records"]:
+                item = f"{record['id']}：{record['run_status']} {source}"
+                if record["run_status"] == "确认成功":
+                    success.append(item + "（明确退出零码，无已知冲突）")
+                elif record["run_status"] == "失败":
+                    failed.append(item)
+                elif record["run_status"] == "存在调用记录但未证实成功":
+                    possible.append(item)
+                else:
+                    unknown.append(item)
+            lines.extend("- " + issue for issue in data["issues"])
         elif obs["tool"] == "list_directory":
             lines.append(f"- 已浏览 {obs['arguments'].get('path', '.')} 的一页目录 " + source)
         else:
@@ -65,15 +78,89 @@ def evidence_summary(ctx):
     return "\n".join(lines)
 
 
+def result_findings(result):
+    """从已完成工具的结构化数据提取事实，不从原始日志或文件存在推理。"""
+    if not result.get("ok"):
+        return []
+    data = result.get("data") or {}
+    if "run_status" not in data or "id" not in data:
+        return []
+    lines = [f"任务 {data['id']}：{data['run_status']}。"]
+    errors = data.get("record", {}).get("errors", data.get("errors", []))
+    if errors:
+        lines.append("记录的错误：" + "；".join(errors))
+    if "output_status" in data:
+        lines.append(f"产物核验：{data['output_status']}；产物存在或摘要一致不能证明运行成功。")
+    return lines
+
+
+def delivery_summary(ctx):
+    """按岗位展示已交付结论与引用，避免预算兜底退化成文件操作清单。"""
+    lines = []
+    for key, role in (("runs", "Run"), ("code", "Code"), ("trace", "Trace")):
+        for delivery in ctx.get(key, []):
+            ids = [item for item in delivery["evidence_ids"] if item in ctx["evidence"]]
+            citations = " ".join(f"[{item}]" for item in ids[:8])
+            lines.append(f"- {role} 已交付：{delivery['summary']} {citations}".rstrip())
+            for record in delivery["records"]:
+                findings = result_findings(record)
+                if findings:
+                    sources = " ".join(f"[{item}]" for item in record["evidence_ids"][:8]
+                                       if item in ctx["evidence"])
+                    lines.append("  " + " ".join(findings) + " " + sources)
+    if not lines:
+        return ""
+    text = "已取得的岗位结论（仅限已调查范围）\n" + "\n".join(dict.fromkeys(lines))
+    for item in re.findall(r"\[(E\d{4,})\]", text):
+        if item not in ctx["evidence"]:
+            text = text.replace(f"[{item}]", "（引用待核实）")
+    return project_files.redact(text)
+
+
+def partial_delivery(ctx, role, reason):
+    """限额到达时仅交回本次派单的成功观察，通过正常交付函数保存。"""
+    records = [obs["result"] for obs in ctx["observations"][ctx["assignment_start"]:]
+               if obs["role"] == role and obs["result"]["ok"]]
+    ids = list(dict.fromkeys(item for record in records for item in record["evidence_ids"]))[:40]
+    findings = [line for record in records for line in result_findings(record)]
+    summary = " ".join(dict.fromkeys(findings)) or f"已取得 {len(records)} 次工具观察，尚未形成完整结论"
+    return {"summary": project_files.redact(summary)[:1800], "evidence_ids": ids,
+            "gaps": [reason + "；本次为部分交付，未核验部分不能视为完成"]}
+
+
+def check_summary(ctx):
+    """简短呈现程序核验的清单；没有支持的核验器就明确未核验。"""
+    lines = []
+    for item in ctx.get("checks", []):
+        ids = [key for key in item["evidence_ids"] if key in ctx["evidence"]]
+        verified = item["status"] == "已核实" and bool(ids)
+        answer = item["answer"] if verified else "尚无匹配的结构化核验结果"
+        sources = " ".join(f"[{key}]" for key in ids)
+        lines.append(f"- {item['question']}：{'已核实' if verified else '未核验'}；{answer} {sources}".rstrip())
+    return project_files.redact("原问题核验清单\n" + "\n".join(lines)) if lines else ""
+
+
 def complete_answer(ctx, text=""):
     """直接回答、工具统计和证据兜底共用入口，不按用户问法分类。"""
     observations = ctx["observations"]
     searches = [obs for obs in observations if obs["tool"] == "search_files" and obs["result"]["ok"]]
     inventory = observations and all(obs["tool"] in ("search_files", "list_directory") for obs in observations)
-    if inventory and searches:
-        return "\n\n".join(file_summary(obs) for obs in searches)
     if not text.strip():
-        return evidence_summary(ctx)
+        checks = check_summary(ctx)
+        if checks:
+            gaps = list(dict.fromkeys(ctx.get("gaps", [])))
+            return checks + ("\n缺口：" + "；".join(gaps) if gaps else "")
+        delivered = delivery_summary(ctx)
+        if delivered:
+            gaps = list(dict.fromkeys(ctx.get("gaps", [])))
+            return delivered + ("\n缺口：" + "；".join(gaps) if gaps else "")
+        if inventory:
+            listing = "\n\n".join(file_summary(obs) for obs in searches)
+            return listing + "\n仅有文件清单，不能确认执行顺序，缺少运行记录。"
+        fallback = evidence_summary(ctx)
+        if ctx.get("gaps"):
+            fallback += "\n缺口：" + "；".join(ctx["gaps"])
+        return fallback
     invalid = re.findall(r"\[(E\d{4,})\]", text)
     invalid = [key for key in invalid if key not in ctx["evidence"]]
     if invalid:
@@ -83,7 +170,42 @@ def complete_answer(ctx, text=""):
                 + text + "\n\n已取得的证据\n" + evidence_summary(ctx))
     if not re.search(r"\[E\d{4,}\]", text):
         text += "\n\n来源位置见下方证据索引；运行历史、数据来源和科研解释仍需结合这些资料核实。"
+    if ctx.get("checks"):
+        text += "\n\n" + check_summary(ctx)
     return text
+
+
+def order_sections(ctx):
+    """分别呈现设计关系和调用证据；不从文件名、时间戳排列全项目。"""
+    tasks, dependencies = lineage.delivered_records(ctx)
+    lines = ["", "## 代码设计上的依赖顺序", "",
+             "以下为静态调用或数据依赖候选，可能是分支或部分关系，不证明实际执行。"]
+    relations = lineage.design_relations(dependencies)
+    for relation in relations:
+        via = "，经 " + relation["via"] if relation.get("via") else ""
+        uncertain = "；控制流不确定" if relation["uncertain"] else ""
+        lines.append(f"- {relation['from']} → {relation['to']}（{relation['relation']}{via}，"
+                     f"{relation['to'] if relation.get('via') else relation['from']} 第 {relation['line']} 行{uncertain}）")
+    if not relations:
+        lines.append("- 尚无可拼接的脚本间依赖；不能按文件名或修改时间强排。")
+    for item in dependencies:
+        if item.get("type") == "files" and not item.get("path"):
+            lines.append(f"- {item.get('source_script')} 第 {item['line']} 行路径未解析：{item.get('expression', '')}")
+    lines.extend(["", "## 有记录支持的实际执行顺序", "",
+                  "逐项列出执行台账；不同文件之间不推定先后。同一日志内只保留调用出现顺序，不代表成功或完成顺序。"])
+    if not tasks:
+        lines.append("- 无可核实的运行台账，实际执行顺序无法确认；没有 Slurm 不影响代码调查。")
+    for task in tasks:
+        script = task["files"]["script"]
+        sources = "；".join(f"{row['file']}:{row['line']}" for row in task["evidence"][:12])
+        lines.append(f"- {task['id']} · {script['path'] or '脚本未知'} · {task['run_status']}；"
+                     f"当前脚本版本：{script['status']}；证据：{sources or '缺失'}")
+        for error in task.get("errors", []):
+            lines.append("- 错误：" + error)
+        for issue in task["issues"]:
+            lines.append("- 缺证：" + issue)
+    lines.append("历史版本的成功不代表当前脚本一致；产物存在、行数、final 名称或空 err 均不能单独证明成功。")
+    return lines
 
 
 def render(ctx):
@@ -91,6 +213,8 @@ def render(ctx):
     lines = ["# ProjectTrace 调查报告", "", ctx["question"], "",
              ctx["mode"] + " · " + ctx["stop"], ""]
     lines.append(ctx.get("answer") or complete_answer(ctx))
+    if ctx.get("code") or ctx.get("runs"):
+        lines.extend(order_sections(ctx))
     lines.extend(["", "## 调查记录", ""])
     for number, observation in enumerate(ctx.get("observations", []), 1):
         result = observation["result"]

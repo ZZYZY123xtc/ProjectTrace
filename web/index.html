@@ -1,19 +1,28 @@
 <!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ProjectTrace · 科研溯源</title><link rel="stylesheet" href="/style.css">
-<header><nav><b><i>⌘</i> ProjectTrace</b><span id="project">正在读取项目…</span><small>●  本地只读</small><button id="refresh">↻ 刷新</button></nav></header>
+<title>ProjectTrace · 实时调查</title><link rel="stylesheet" href="/style.css">
+<header><nav><b><i>⌘</i> ProjectTrace</b><span id="project">本地科研项目</span><small>● 本地只读</small><button id="refresh">刷新连接状态</button></nav></header>
 <main>
-<section class="hero"><div class="eyebrow">PROJECTTRACE　 /　 RESEARCH WORKSPACE</div>
-<h1>科研溯源工作台</h1>
-<form><input id="q" required maxlength="500" aria-label="调查问题" placeholder="例如，周报里的 8 个样本来自哪次任务？">
-<select id="mode" aria-label="运行模式"><option value="offline">离线浏览</option></select><button class="primary" id="run">开始调查 ↗</button></form>
-<div id="presets"></div><div id="notice" role="status"></div></section>
-<section id="answer" hidden><div class="bar"><h2>调查报告</h2><button id="md">下载 Markdown</button><button id="json">下载 JSON</button><button id="close">收起</button></div>
-<div id="trail"></div><div id="stats"></div><pre id="body"></pre></section>
-<div class="grid"><section><div class="bar"><h2>Slurm 任务</h2><select id="filter" aria-label="筛选任务"><option>全部</option><option>调度成功</option><option>失败</option><option>冲突</option><option>未知</option></select></div>
-<div id="counts"></div><div id="list"></div></section>
-<section><div class="bar"><h2 id="title">数据血缘</h2><button id="inspect">调查此任务 ↗</button></div>
-<div id="flow"></div><div id="detail"></div>
-<details><summary id="summary">来源证据</summary><div id="sources"></div></details></section></div>
-<footer>ProjectTrace　·　仅分析已有记录，不执行科研脚本。调查报告保存至工具的 output 目录。</footer>
-</main><script src="/app.js"></script></html>
+<details id="project-picker"><summary>更换项目目录</summary>
+<form id="project-form"><label for="project-path">本机文件夹完整路径</label>
+<input id="project-path" required maxlength="2000" autocomplete="off" spellcheck="false" placeholder="从资源管理器复制文件夹路径并粘贴">
+<button id="project-switch" type="submit">切换目录</button></form>
+<p>仅切换本地调查范围，不上传文件、不调用模型。调查进行中不能切换；提问发送前仍需确认。</p></details>
+<section class="hero"><div class="eyebrow">PROJECTTRACE / RESEARCH WORKSPACE</div>
+<h1>提问，沿着证据调查</h1><p>Manager 按需派单给 Code、Run、Trace。只分析已有资料，不执行科研脚本。</p>
+<form id="ask-form"><input id="q" required maxlength="500" aria-label="调查问题" placeholder="代码设计上有哪些依赖？实际运行记录能确认到哪一步？">
+<button class="primary" id="run">开始实时调查 ↗</button><button type="button" id="cancel" disabled>停止</button></form>
+<div id="notice" role="status" aria-live="polite"></div></section>
+<section id="progress" hidden><div class="bar"><h2>实时调查</h2><span id="completed">等待事件</span></div>
+<p id="current" role="status" aria-live="polite"></p><div id="roles" class="roles"></div></section>
+<section id="answer" hidden><h2 id="answer-title">最终回答</h2><pre id="body"></pre><div id="stats"></div>
+<details><summary>证据索引与缺口</summary><div id="evidence"></div></details>
+<details><summary>报告与下载</summary><p id="saved"></p><button id="md">下载 Markdown</button><button id="json">下载 JSON</button>
+<p>下载文件仅含回答、证据索引和操作轨迹；完整调查记录保存在工具的 output 目录。</p></details></section>
+<details id="record" hidden><summary>完整实时轨迹</summary><ol id="trail"></ol></details>
+<details id="project-details"><summary>可选：Slurm 任务与血缘详情</summary><p id="overview-notice">展开时读取，不影响上方提问。</p>
+<div class="grid" id="job-panels" hidden><section><div class="bar"><h2>Slurm 任务</h2><select id="filter" aria-label="筛选任务"><option>全部</option><option>调度成功</option><option>失败</option><option>冲突</option><option>未知</option></select></div>
+<div id="counts"></div><div id="list"></div></section><section><div class="bar"><h2 id="title">数据血缘</h2><button id="inspect">调查此任务 ↗</button></div>
+<div id="flow"></div><div id="detail"></div><details><summary id="summary">来源证据</summary><div id="sources"></div></details></section></div></details>
+<footer>ProjectTrace · 联网需以 --allow-model 显式开启，发送前再次确认。基础脱敏不能保证移除所有敏感内容。</footer>
+</main><script src="/stream.js"></script><script src="/app.js"></script></html>

@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "00_scripts/01_filter.py", line 12, in <module>
+    if float(row["score"]) >= threshold:
+KeyError: 'score'

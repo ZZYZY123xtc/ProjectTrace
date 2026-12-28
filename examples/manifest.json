@@ -1,0 +1,46 @@
+{
+  "format": 1,
+  "files": {
+    "non_slurm/scripts/01_prepare.R": "cc728830871875d88c0308b749a060eb71e819cbd04521b45588f170b7d23bbd",
+    "non_slurm/scripts/02_filter.py": "78eefbeaa9f8c2ebad1a4593a9407bb5c3a149de013ebf40212715bedf2420cb",
+    "non_slurm/scripts/03_summary.R": "0d23c2284e973994f98fb8f02f661ba1138f118bbb98a515e2f00498792471ac",
+    "non_slurm/pipeline.sh": "2c49712f5207afc91308e5aa9bee3a3a6d00b45dbcfa1200944ceb4b379ee6bf",
+    "non_slurm/data/raw.csv": "e818c37a5018aad36c71a23d0ff5424b8dd18b0ab45953b3a20239bc56abc9a2",
+    "non_slurm/data/prepared.csv": "e818c37a5018aad36c71a23d0ff5424b8dd18b0ab45953b3a20239bc56abc9a2",
+    "non_slurm/results/selected.csv": "c978bcde9de637294b6ba6d0623bd71019e49180b10fd51680654afcc9affc91",
+    "non_slurm/.Rhistory": "2c0977a78901b010beff9db0bc214ec0daa8cf512a6c03d5e65be2bcbcbb5ca7",
+    "non_slurm/reports/notes.md": "405c194c8c7ee6de7901ef32b18f0b262a09999af3daa2a38d065e204757aa28",
+    "non_slurm/logs/terminal.txt": "e62d396d25c9384f3e039080c35d513d409c5a5196b4db9b17ecca10c4d651d1",
+    "slurm/00_scripts/01_filter.py": "c850572d7748c9602a771799bdb0edb310a234550403756f24deb64fe744e0b6",
+    "slurm/00_scripts/02_filter.py": "efac5360da586e54be3266627d1a4bc6b97673646689563518e8c60f200c0431",
+    "slurm/versions/02_filter_v0.py": "0a8845461f464b69b2596247492cbba7b9eb6c85cd62a29a994ce4d6458af418",
+    "slurm/versions/02_filter_v1.py": "c850572d7748c9602a771799bdb0edb310a234550403756f24deb64fe744e0b6",
+    "slurm/versions/selected_73102.csv": "7c0a2e59064a74706e8db2b6f8e767d05c30a8855ec49b8fa158295c2c40f67d",
+    "slurm/01_data/samples.csv": "e818c37a5018aad36c71a23d0ff5424b8dd18b0ab45953b3a20239bc56abc9a2",
+    "slurm/01_data/missing_score.csv": "b709b02ca2d94854a835af03506d2cf6b2cd9916a9c269018832f3b3bf5d9ef5",
+    "slurm/02_results/run_73101/selected.csv": "79d8179bb066e30f77a967d7baa8b9de1ed49945a1e5c2533d554c38f5f6bd72",
+    "slurm/02_results/shared/selected.csv": "837007a8b5f984d83c5a99fb05580808c5ee59d26ca77c514ab2c0e51fcd2509",
+    "slurm/02_results/run_73104/selected.csv": "c978bcde9de637294b6ba6d0623bd71019e49180b10fd51680654afcc9affc91",
+    "slurm/03_report/weekly.md": "08f8635c2e05a6e163262c387f97c7bdc2d69aa5d15c17fe01983b985727f417",
+    "slurm/03_report/ambiguous.md": "44e23e995399643bff01f459754e9c39c818eeb0a98f10126d88367c4fbb82e5",
+    "slurm/submit.sh": "be4d7896933727bef9b2e24758d4634a15d64e4d0dfd4e97990f65361cddd703",
+    "slurm/00-log/73101.out": "1247a797b85861ef6d0318a1e9a1f7c4f523181879881a762e0d753de9afc965",
+    "slurm/00-log/73101.err": "b9ab3d11b679e69ca2a26fb5a26635b872d73f0d4a6e11f60bbd4f150ef143e6",
+    "slurm/00-log/73102.out": "0891520b15f1890abbc8cf5fdaebf5c498af00555bcbaa943ac583721b464f20",
+    "slurm/00-log/73102.err": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "slurm/00-log/73103.out": "3eaa6b41cd69903e5f132cd3d6c9030380066133171092eee14ae8506c489c48",
+    "slurm/00-log/73103.err": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "slurm/00-log/73104.out": "a0ce32ba06f6c191c9fac8305b171ef1419608a9c237b50c4a8604d77b091c10",
+    "slurm/00-log/73104.err": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "slurm/00-log/sacct.psv": "7c04db918d41f1c3a8b3abad017797df9a8ad4baa3daba54e96443e0e7c94f6e"
+  },
+  "historical": {
+    "slurm/00-log/73102.out": {
+      "00_scripts/02_filter.py": "slurm/versions/02_filter_v0.py",
+      "02_results/shared/selected.csv": "slurm/versions/selected_73102.csv"
+    },
+    "slurm/00-log/73104.out": {
+      "00_scripts/02_filter.py": "slurm/versions/02_filter_v1.py"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+JOB=73102
+START=2026-01-02T10:10:00
++ python 00_scripts/02_filter.py 01_data/samples.csv 02_results/shared/selected.csv
+0a8845461f464b69b2596247492cbba7b9eb6c85cd62a29a994ce4d6458af418  00_scripts/02_filter.py
+e818c37a5018aad36c71a23d0ff5424b8dd18b0ab45953b3a20239bc56abc9a2  01_data/samples.csv
+7c0a2e59064a74706e8db2b6f8e767d05c30a8855ec49b8fa158295c2c40f67d  02_results/shared/selected.csv
+total=12 kept=10 threshold=2
+END=2026-01-02T10:11:00

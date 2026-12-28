@@ -21,20 +21,48 @@ TOOLS = {
     "compare_versions": (actions.compare_versions, "只读比较最近两份数据库快照", None),
     "inspect_script": (actions.inspect_script, "查询脚本结构和源码行号", "script"),
     "inspect_job": (actions.inspect_job, "核对任务状态和三个文件版本", "job_id"),
+    "inspect_runs": (actions.inspect_runs, "审计项目内历史、终端记录和日志；无需 Slurm，区分调用记录与成功证据", None),
     "trace_report": (actions.trace_report, "追踪 Markdown 报告引用来源", "report"),
     "analyze_impact": (actions.analyze_impact, "调查脚本变更的下游影响", "script"),
 }
 ROLES = {
-    "Explorer": ["search_files", "compare_versions", "trace_report"],
-    "Analyst": ["inspect_script", "inspect_job", "analyze_impact", "trace_report"],
-    "Reviewer": ["inspect_job", "trace_report", "compare_versions"],
+    "Manager": ["search_files", "list_directory"],
+    "Code": ["search_files", "list_directory", "read_file", "search_text", "inspect_script", "compare_versions"],
+    "Run": ["search_files", "list_directory", "read_file", "search_text", "inspect_job", "inspect_runs"],
+    "Trace": ["search_files", "list_directory", "read_file", "search_text", "trace_report", "analyze_impact"],
 }
-for role in ROLES:
-    ROLES[role].extend(["list_directory", "read_file", "search_text"])
-ROLES["Analyst"].append("search_files")
-ROLES["Reviewer"].append("search_files")
+
+
+readable = project_files.readable
+
+
+def authorize_path(context, role, name, args):
+    """业务执行前验证路径、隐藏目录、文件类型和派单范围。"""
+    if name in {"inspect_job", "compare_versions"} and context.get("task") and context["task"][-1]["scope"] != ".":
+        raise ValueError("此汇总工具需要 Manager 明确派单全项目范围")
+    for key in ("path", "script", "report"):
+        if key not in args:
+            continue
+        path = project_files.safe_path(context["root"], args[key])
+        relative = path.relative_to(context["root"])
+        if any(part.startswith(".") for part in relative.parts[:-1]) or (path.name.startswith(".") and path.name.lower() != ".rhistory"):
+            raise ValueError("拒绝隐藏目录或敏感文件")
+        if role != "Manager" and context.get("task"):
+            scope = project_files.safe_path(context["root"], context["task"][-1]["scope"])
+            if not path.is_relative_to(scope):
+                location = project_files.redact(scope.relative_to(context["root"]).as_posix())
+                raise ValueError(f"路径超出当前派单范围 {location}；请在此范围指定 path，或交回 Manager 请求扩大范围")
+        if name == "analyze_impact" and not readable("Code", relative):
+            raise ValueError("影响分析需要代码或配置路径")
+        if name in {"read_file", "inspect_script", "trace_report"}:
+            if not readable(role, relative):
+                raise ValueError("岗位无权读取该文件类型")
+        if name == "inspect_runs" and path.is_file() and not readable("Run", relative):
+            raise ValueError("运行审计只接受运行记录文件或目录")
+
 
 OPTIONS = {
+    "inspect_runs": {"path": ("string", ".")},
     "list_directory": {"path": ("string", "."), "offset": ("integer", 0)},
     "search_files": {"path": ("string", "."), "offset": ("integer", 0),
                      "include_excluded": ("boolean", False), "name": ("string", ""),
@@ -49,7 +77,8 @@ def new_context(root):
     root = Path(root).resolve(strict=True)
     if not root.is_dir() or scanner.OUTPUT.resolve().is_relative_to(root):
         raise ValueError("需要有效项目目录，且输出必须在扫描范围之外")
-    return {"root": root, "evidence": {}, "history": []}
+    return {"root": root, "evidence": {}, "history": [], "observations": [],
+            "task": [], "code": [], "runs": [], "trace": [], "gaps": []}
 
 
 def schema(name):
@@ -144,8 +173,17 @@ def call_tool(context, role, name, args):
         clean = validate(role, name, args)
         for key, value in clean.items():
             summary[key] = value if type(value) in (int, bool) else f"{len(value)} 字符"
+        if name in {"search_text", "search_files", "list_directory", "inspect_runs"}:
+            clean.setdefault("path", ".")
+        authorize_path(context, role, name, clean)
         function = TOOLS[name][0]
-        data, sources = function(context["root"], clean)
+        if name == "search_text":
+            data, sources = project_files.search_text(context["root"], clean,
+                allowed=lambda path: readable(role, path.relative_to(context["root"])))
+        elif name in {"trace_report", "analyze_impact"}:
+            data, sources = actions.trace_delivered(context, name, clean)
+        else:
+            data, sources = function(context["root"], clean)
         result["evidence_ids"] = register(context, sources)
         result["data"] = data
         result["ok"] = True

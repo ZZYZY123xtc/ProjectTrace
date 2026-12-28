@@ -29,7 +29,7 @@ def check_edge(edge, nodes, writers):
         if edge["verification"] != "输出摘要一致":
             return "报告来源未确认"
     elif relation in ("脚本", "输入"):
-        if target["status"] != "调度成功":
+        if target["status"] not in {"调度成功", "确认成功"}:
             return target["status"]
     elif relation != "历史输出":
         return relation
@@ -94,7 +94,52 @@ def analyze(graph, script, preview=False):
         result["issues"].append("没有匹配的历史脚本记录")
     trace(graph, starts, outgoing, writers, result)
     flag_gaps(graph, result)
+    confirmed = {graph["nodes"][item["chain"][-1]]["path"]
+                 for item in result["outputs"] + result["reports"]}
+    result["candidates"] = [item for item in candidate_impacts(graph, script)
+                            if item["path"] not in confirmed and not item["path"].startswith("job:")]
+    result["unknown"] = list(dict.fromkeys(result["issues"] + [item["reason"] for item in result["stopped"]]))
+    if any(item.get("path") is None and item.get("source_script") == script
+           for item in graph.get("static_dependencies", []) if item.get("type") == "files"):
+        result["unknown"].append("起点有动态文件路径，无法列全下游")
     return result
+
+
+def candidate_impacts(graph, script):
+    """按路径传播静态或未核验的影响候选，绝不合并进已核实的版本链。"""
+    adjacency, nodes = {}, graph["nodes"]
+    for edge in graph["edges"]:
+        if edge["relation"] == "静态依赖候选":
+            source, target = nodes[edge["from"]]["path"], nodes[edge["to"]]["path"]
+            if edge.get("dependency_role") == "调用":
+                # 修改被调用脚本，需要复核调用方，方向与调用箭头相反。
+                source, target = target, source
+        elif edge["relation"] == "脚本":
+            source, target = nodes[edge["from"]]["path"], edge["to"]
+        elif edge["relation"] == "输入":
+            source, target = nodes[edge["from"]]["path"], edge["to"]
+        elif "输出" in edge["relation"]:
+            source, target = edge["from"], nodes[edge["to"]]["path"]
+        elif edge["relation"] == "引用":
+            source, target = nodes[edge["from"]]["path"], nodes[edge["to"]]["path"]
+        else:
+            continue
+        adjacency.setdefault(source, []).append((target, edge))
+    queue, visited, candidates = deque([(script, [script])]), set(), []
+    while queue:
+        source, chain = queue.popleft()
+        if source in visited:
+            continue
+        visited.add(source)
+        for target, edge in adjacency.get(source, []):
+            if target in chain:
+                continue
+            next_chain = chain + [target]
+            candidates.append({"path": target, "chain": next_chain, "line": edge.get("line"),
+                               "reason": "仅路径或静态关系候选，不证明已执行或采用",
+                               "verification": edge["verification"]})
+            queue.append((target, next_chain))
+    return candidates
 
 
 def flag_gaps(graph, result):

@@ -9,9 +9,30 @@ EXCLUDED = {".git", ".venv", "venv", "env", "site-packages", "__pycache__",
             "node_modules", ".idea", ".pytest_cache"}
 TEXT = {".md", ".txt", ".py", ".sh", ".sbatch", ".slurm", ".out", ".err",
         ".log", ".csv", ".tsv", ".psv", ".json", ".yaml", ".yml", ".toml",
-        ".ini", ".cfg", ".r", ".rmd", ".ipynb", ".rhistory", ".qmd", ".nf", ".smk"}
+        ".ini", ".cfg", ".r", ".rmd", ".ipynb", ".rhistory", ".qmd", ".nf", ".smk",
+        ".stdout", ".stderr"}
 CODE = {".r", ".py", ".sh", ".bash", ".zsh", ".rmd", ".qmd", ".ipynb",
         ".jl", ".pl", ".nf", ".smk", ".sbatch", ".slurm"}
+
+
+def readable(role, path):
+    """按真实相对路径分类，日志目录优先于扩展名。"""
+    parts = [part.lower() for part in path.parts]
+    name, suffix = path.name.lower(), path.suffix.lower()
+    if any(part.startswith(".") for part in parts[:-1]) or (name.startswith(".") and name != ".rhistory"):
+        return False
+    if any(part in {"00-log", "log", "logs", "history"} for part in parts[:-1]):
+        return role == "Run" and suffix in {".out", ".err", ".stdout", ".stderr", ".log", ".txt", ".psv", ".json"}
+    terminal_text = suffix == ".txt" and re.match(r"^(terminal|console|session|history|stdout|stderr)(?:[_.-]|$)", name)
+    if terminal_text or suffix in {".out", ".err", ".stdout", ".stderr", ".log", ".rhistory"} or name in {
+            ".rhistory", "sacct.psv", "terminal.txt", "stdout", "stderr", "stdout.txt",
+            "stderr.txt", "terminal.log", "console.txt", "history.txt", "session.txt"}:
+        return role == "Run"
+    if role == "Run":
+        return False
+    if role == "Code":
+        return suffix in CODE | {".json", ".yaml", ".yml", ".toml", ".ini", ".cfg"}
+    return role == "Trace" and suffix in {".md", ".txt"}
 
 
 def safe_path(root, relative):
@@ -21,6 +42,8 @@ def safe_path(root, relative):
         raise ValueError("只允许项目内相对路径")
     path = root
     for part in name.parts:
+        if part.endswith((".", " ")) or "~" in part:
+            raise ValueError("拒绝路径别名")
         path = path / part
         info = path.lstat()
         if stat.S_ISLNK(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -57,8 +80,15 @@ def text_lines(root, relative):
         raise ValueError("不读取凭据文件")
     with path.open("rb") as stream:
         data = stream.read(1024 * 1024 + 1)
-    if b"\0" in data or b"PRIVATE KEY-----" in data or len(data) > 1024 * 1024:
+    if b"PRIVATE KEY-----" in data or len(data) > 1024 * 1024:
         raise ValueError("二进制或超过 1 MiB，请使用专用工具")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16")
+        if "\0" in text or "PRIVATE KEY-----" in text:
+            raise ValueError("二进制或凭据文件")
+        return text.splitlines()
+    if b"\0" in data:
+        raise ValueError("二进制文件")
     try:
         return data.decode("utf-8-sig").splitlines()
     except UnicodeDecodeError:
@@ -89,6 +119,9 @@ def walk(root, relative, include, status=None):
     pending = [safe_path(root, relative)]
     status = status if status is not None else {}
     status.update({"complete": True, "skipped": 0})
+    if pending[0].is_file():
+        yield pending[0]
+        return
     visited = 0
     while pending and visited < 5000:
         folder = pending.pop()
@@ -184,14 +217,16 @@ def read_page(path, args, encoding):
             "next_start": start + len(rows) if more else None}, sources
 
 
-def search_text(root, args):
+def search_text(root, args, allowed=None):
     """在有限文本范围内进行普通字符串搜索，返回位置供继续读取。"""
     rows, sources = [], []
     checked, skipped, status, limited = 0, 0, {}, False
     for path in walk(root, args.get("path", "."), args.get("include_excluded", False), status):
         if checked >= 200:
             break
-        if path.suffix.lower() not in TEXT and path.name.lower() != ".rhistory":
+        if path.suffix.lower() not in TEXT and path.name.lower() not in {".rhistory", "stdout", "stderr"}:
+            continue
+        if allowed is not None and not allowed(path):
             continue
         checked += 1
         name = path.relative_to(root).as_posix()

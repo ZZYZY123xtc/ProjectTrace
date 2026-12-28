@@ -1,155 +1,300 @@
-"""官方 Swarm 负责循环和交接，ProjectTrace 检查预算、权限与引用。"""
+"""官方 Swarm 执行循环；应用层只负责权限、预算和批次校验。"""
 import json
+import re
 import time
+from copy import copy
 from types import SimpleNamespace
-
 from swarm import Swarm
 from swarm.types import Response
 from openai.types.chat import ChatCompletionMessage
-
 import agents
 import agent_state
-import offline
+import model_messages
 import tools
 import report
+from events import ClientDisconnected, event_sink
 
 
 def guard(agent, name, args, ctx):
-    """调用前检查函数白名单和交接预算，不手动切换 Agent。"""
+    """无副作用的前置检查，拒绝时绝不执行业务函数。"""
     if not isinstance(args, dict):
         return "工具参数必须是对象"
-    transfer = name.startswith("transfer_to_")
+    if agent.name == "Manager" and ctx.get("closing"):
+        return "已进入收尾阶段，请直接汇总已交付结论与缺口，不再调用工具或派单"
     if name not in [fn.__name__ for fn in agent.functions]:
-        return "非法交接对象" if transfer else "工具未授权"
-    if not transfer:
+        return "工具或交接未授权"
+    if name == "plan_checks":
+        return agent_state.validate_checks(ctx, args)
+    if not name.startswith("transfer_to_"):
         try:
-            tools.validate(agent.name, name, args)
-        except ValueError as error:
+            clean = tools.validate(agent.name, name, args)
+            if name in {"search_text", "search_files", "list_directory", "inspect_runs"}:
+                clean.setdefault("path", ".")
+            tools.authorize_path(ctx, agent.name, name, clean)
+        except (ValueError, OSError) as error:
             return str(error)
         return ""
-    if args:
-        return "交接函数不接受参数"
-    if not ctx["handoffs_left"]:
+    if ctx["handoffs_left"] <= 0:
         return "交接次数已达上限"
-    if agent.name == "Reviewer":
-        if not ctx["returns_left"]:
-            return "退回复核次数已达上限"
-        ctx["returns_left"] -= 1
-    ctx["handoffs_left"] -= 1
+    if agent.name == "Manager":
+        if set(args) != {"question", "scope"}:
+            return "派单必须且只能包含 question 和 scope"
+        if any(type(value) is not str or not value.strip() or len(value) > 1000 for value in args.values()):
+            return "派单问题和范围必须为有限非空文本"
+        try:
+            path = tools.project_files.safe_path(ctx["root"], args["scope"])
+            if not path.is_dir() or any(part.startswith(".") for part in path.relative_to(ctx["root"]).parts):
+                return "派单范围必须是项目内非隐藏目录"
+        except (ValueError, OSError) as error:
+            return str(error)
+        target = name.removeprefix("transfer_to_")
+        if ctx[target if target != "run" else "runs"] and ctx["returns_left"] <= 0:
+            return "补查次数已达上限"
+        if ctx["handoffs_left"] < 2:
+            return "剩余交接不足以派出并交回"
+    else:
+        if set(args) != {"summary", "evidence_ids", "gaps"}:
+            return "交付必须且只能包含 summary、evidence_ids、gaps"
+        if type(args["summary"]) is not str or not args["summary"].strip() or len(args["summary"]) > 2000:
+            return "交付摘要必须为有限非空文本"
+        for key in ("evidence_ids", "gaps"):
+            if type(args[key]) is not list or len(args[key]) > 40 or any(type(v) is not str or len(v) > 1000 for v in args[key]):
+                return "引用和缺证必须为有限字符串列表"
+        owned = {key for obs in ctx["observations"][ctx["assignment_start"]:]
+                 if obs["role"] == agent.name and obs["result"]["ok"]
+                 for key in obs["result"]["evidence_ids"]}
+        if agent.name == "Trace":
+            owned.update(key for group in (ctx["code"], ctx["runs"]) for delivery in group
+                         for key in delivery["evidence_ids"])
+        cited = set(re.findall(r"\[(E\d{4,})\]", args["summary"]))
+        if not (set(args["evidence_ids"]) | cited).issubset(owned):
+            return "不能提交未由本岗取得的证据编号"
+        if not args["evidence_ids"] and not any(v.strip() for v in args["gaps"]):
+            return "没有证据时必须明确缺证"
     return ""
 
 
 def choose_message(provider, agent, history, ctx):
-    """让决策源看到官方完整消息；测试也可返回函数名与参数。"""
     message = provider(agent, history, ctx)
     if isinstance(message, tuple):
-        name, args = message
-        return offline.message(name, args, len(history))
+        return model_messages.tool_message(*message, len(history))
     return message
 
 
 class ProjectSwarm(Swarm):
-    """复用官方执行机制，仅在取得决策时加应用约束。"""
+    """保留官方执行和 Result.agent 交接，不另写循环。"""
 
-    def __init__(self, provider):
+    def __init__(self, provider, on_event=None):
         self.provider = provider
         self.seen = {}
-        self.previous = []
+        self.batch_error = ""
+        self.events = event_sink(on_event)
+        self.context = None
+        self.history = []
 
     def get_chat_completion(self, agent, history, context_variables, **options):
-        """接收模型的真实消息，保留带引用的最终回答。"""
         ctx = context_variables
+        self.context, self.history = ctx, history
         ctx["active_agent"] = agent.name
-        for key in self.previous:
-            self.seen[key] = len(ctx["evidence"])
+        agent_state.refresh_checks(ctx)
+        action = agent_state.next_action(ctx)
+        checked = bool(ctx.get("checks")) and all(item["status"] == "已核实" for item in ctx["checks"])
+        ctx["closing"] = action == "answer" and agent.name == "Manager"
+        return_early = agent.name != "Manager" and (action == "answer" or ctx.get("assignment_steps_left", 4) <= 0)
         if ctx["decisions_left"] <= 0:
-            ctx["answer"] = report.complete_answer(ctx)
-            message = ChatCompletionMessage(role="assistant", content=ctx["answer"])
-            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
-        ctx["decisions_left"] -= 1
-        begin = time.perf_counter()
-        message = choose_message(self.provider, agent, history, ctx)
-        if message.tool_calls:
-            reason, target = self.check_calls(message, agent, ctx)
-        else:
-            warning = agent_state.validate_answer(ctx, message.content)
-            if warning:
-                ctx["gaps"].append(warning)
-            target = ""
-            ctx["answer"] = report.complete_answer(ctx, message.content or "")
-            reason = "调查完成" if not warning else "调查完成，部分内容待核实"
-        if reason or target:
-            ctx["history"].append({"role": agent.name, "action": "finish" if reason else "handoff",
-                                   "target": target, "evidence_ids": [],
-                                   "ms": round((time.perf_counter() - begin) * 1000, 2)})
-        if reason:
-            ctx["stop"] = reason
-            if not ctx["answer"]:
+            ctx["stop"] = "决策预算已耗尽（达到次数上限），调查未完成"
+            self.events.emit(agent.name, "budget", "exhausted", summary=ctx["stop"])
+            if agent.name != "Manager":
+                message = model_messages.tool_message("transfer_to_manager",
+                    report.partial_delivery(ctx, agent.name, "调查预算耗尽"), len(history))
+            else:
                 ctx["answer"] = report.complete_answer(ctx)
-            message = ChatCompletionMessage(role="assistant", content=ctx["answer"] or reason)
+                message = ChatCompletionMessage(role="assistant", content=ctx["answer"])
+        elif return_early:
+            reason = "原问题清单已核实" if checked else (
+                "为 Manager 预留最后一次汇总决策" if action == "answer" else "本次派单的 4 次决策预算已用完")
+            ctx["budget_limited"] = not checked or ctx.get("budget_limited", False)
+            self.events.emit(agent.name, "closing" if checked else "budget",
+                             "completed" if checked else "exhausted", summary=reason + "，交回已取得成果")
+            delivery = report.partial_delivery(ctx, agent.name, reason)
+            if checked:
+                delivery["gaps"] = []
+            message = model_messages.tool_message("transfer_to_manager", delivery, len(history))
+        else:
+            ctx["decisions_left"] -= 1
+            if agent.name != "Manager":
+                ctx["assignment_steps_left"] -= 1
+            request_agent = agent
+            if ctx["closing"]:
+                request_agent = copy(agent)
+                request_agent.functions = []
+                request_agent.instructions = (agents.manager_agent.instructions +
+                    "现在仅汇总已交付成果，直接回答原问题并注明未核验项，不再调用工具或派单。")
+            self.events.emit(agent.name, "decision", "started", summary="正在依据已有证据决定下一步")
+            begin = time.perf_counter()
+            try:
+                message = choose_message(self.provider, request_agent, history, ctx)
+            except ClientDisconnected:
+                raise
+            except Exception as error:
+                self.events.emit(agent.name, "decision", "failed",
+                                 ms=(time.perf_counter() - begin) * 1000, summary="本次决策未完成")
+                if ctx["closing"]:
+                    ctx["gaps"].append("最终模型汇总失败，已用本地已核验结果交付；未核验内容仍是缺口")
+                    ctx["failure"] = getattr(error, "detail", {})
+                    ctx["answer"] = report.complete_answer(ctx)
+                    ctx["stop"] = "最终汇总失败，已本地交付阶段性回答，调查未完成"
+                    self.batch_error = ""
+                    return SimpleNamespace(choices=[SimpleNamespace(message=ChatCompletionMessage(
+                        role="assistant", content=ctx["answer"]))])
+                raise
+            self.events.emit(agent.name, "decision", "completed",
+                             ms=(time.perf_counter() - begin) * 1000, summary="已收到本次决策")
+            if ctx["closing"] and message.tool_calls:
+                ctx["gaps"].append("最终汇总返回了工具调用，未执行；已用本地核验结果交付")
+                ctx["answer"] = report.complete_answer(ctx)
+                ctx["stop"] = "最终汇总无效，已本地交付阶段性回答，调查未完成"
+                self.batch_error = ""
+                return SimpleNamespace(choices=[SimpleNamespace(message=ChatCompletionMessage(
+                    role="assistant", content=ctx["answer"]))])
+            if not message.tool_calls and agent.name != "Manager":
+                message = model_messages.tool_message("delivery_required", {}, len(history))
+            elif not message.tool_calls:
+                warning = agent_state.validate_answer(ctx, message.content)
+                if warning:
+                    ctx["gaps"].append(warning)
+                    if ctx["closing"]:
+                        ctx["answer"] = report.complete_answer(ctx)
+                        ctx["stop"] = "最终汇总引用无效，已本地交付阶段性回答，调查未完成"
+                        self.batch_error = ""
+                        return SimpleNamespace(choices=[SimpleNamespace(message=ChatCompletionMessage(
+                            role="assistant", content=ctx["answer"]))])
+                ctx["answer"] = report.complete_answer(ctx, message.content or "")
+                ctx["stop"] = "调查完成，部分内容待核实" if warning or ctx["gaps"] else "调查完成"
+                if (ctx["closing"] and not checked) or ctx.get("budget_limited"):
+                    ctx["stop"] = "决策预算收尾，已汇总现有成果，调查未完成"
+                message = ChatCompletionMessage(role="assistant", content=ctx["answer"])
+        self.batch_error = self.check_calls(message, agent, ctx) if message.tool_calls else ""
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
     def check_calls(self, message, agent, ctx):
-        """先校验整批，再由官方 Swarm 顺序执行并关联每个调用 ID。"""
-        keys, ids = [], set()
-        for call in message.tool_calls:
-            fn = call.function
+        """交接必须独占一批，混合批次整批拒绝并允许纠正。"""
+        calls = message.tool_calls
+        if len(calls) > 1 and any(call.function.name.startswith("transfer_to_") for call in calls):
+            return "交接必须单独调用，本批未执行，请拆分调用"
+        ids = [call.id for call in calls]
+        if not all(ids) or len(set(ids)) != len(ids):
+            return "工具 ID 缺失或重复，本批未执行"
+        for call in calls:
             try:
-                args = json.loads(fn.arguments)
+                json.loads(call.function.arguments)
             except (ValueError, TypeError):
-                return "工具参数不是有效 JSON，本批未执行", ""
-            if not call.id or call.id in ids:
-                return "工具调用 ID 缺失或重复，本批未执行", ""
-            ids.add(call.id)
-            key = (agent.name, fn.name, json.dumps(args, sort_keys=True))
-            if key in keys or self.seen.get(key) == len(ctx["evidence"]):
-                return "重复动作且无新证据，本批未执行", ""
-            keys.append(key)
-        self.previous = keys
-        return "", ""
+                return "工具参数不是有效 JSON，本批未执行"
+        return ""
 
     def handle_tool_calls(self, tool_calls, functions, context_variables, debug):
-        """单个参数错误作为该调用的结果返回，其他调用继续由 Swarm 执行。"""
         ctx = context_variables
-        agent = {"Explorer": agents.explorer_agent, "Analyst": agents.analyst_agent,
-                 "Reviewer": agents.reviewer_agent}[ctx["active_agent"]]
+        agent = agents.AGENTS[ctx["active_agent"]]
         result = Response(messages=[], context_variables={})
         for call in tool_calls:
             name = call.function.name
-            args = json.loads(call.function.arguments)
-            reason = guard(agent, name, args, ctx)
+            args = {} if self.batch_error else json.loads(call.function.arguments)
+            key = (agent.name, name, json.dumps(args, sort_keys=True))
+            reason = self.batch_error or guard(agent, name, args, ctx)
+            if not reason and not name.startswith("transfer_to_") and self.seen.get(key) == len(ctx["evidence"]):
+                reason = "重复动作且无新证据，请修改调查范围或交回缺证"
             if reason:
-                error = tools.call_tool(ctx, agent.name, name, args)
-                error["error"] = reason
                 result.messages.append({"role": "tool", "tool_call_id": call.id,
-                                        "content": json.dumps(error, ensure_ascii=False)})
+                    "content": json.dumps({"ok": False, "error": reason}, ensure_ascii=False)})
+                ctx["history"].append({"role": agent.name, "tool": "拒绝", "status": "失败", "ms": 0, "evidence_ids": []})
+                self.events.emit(agent.name, "tool", "failed",
+                                 tool=name if name in tools.TOOLS else "拒绝",
+                                 summary="调用被拒绝，本次未执行；请纠正参数或交回缺证")
                 continue
-            partial = super().handle_tool_calls([call], functions, ctx, debug)
+            target = name.removeprefix("transfer_to_")
+            repeated = agent.name == "Manager" and name.startswith("transfer_to_") and bool(ctx[target if target != "run" else "runs"])
+            summary = tool_summary(ctx, agent.name, name, args)
+            self.events.emit(agent.name, "tool", "started", tool=name, summary=summary)
+            begin = time.perf_counter()
+            try:
+                partial = super().handle_tool_calls([call], functions, ctx, debug)
+            except ClientDisconnected:
+                raise
+            except Exception:
+                self.events.emit(agent.name, "tool", "failed", tool=name,
+                                 ms=(time.perf_counter() - begin) * 1000, summary="工具异常，本次未完成")
+                raise
+            elapsed = (time.perf_counter() - begin) * 1000
+            data = json.loads(partial.messages[0]["content"])
+            ok = bool(partial.agent) if name.startswith("transfer_to_") else data.get("ok", False)
+            ids = data.get("evidence_ids", [])
+            self.events.emit(agent.name, "tool", "completed" if ok else "failed", tool=name,
+                             ms=elapsed, evidence_ids=ids,
+                             summary="已完成本次调用" if ok else "工具未完成，详情保留在本地调查记录")
+            self.seen[key] = len(ctx["evidence"])
             result.messages.extend(partial.messages)
             result.context_variables.update(partial.context_variables)
+            agent_state.refresh_checks(ctx)
             if partial.agent:
+                ctx["handoffs_left"] -= 1
+                if repeated:
+                    ctx["returns_left"] -= 1
+                if agent.name == "Manager":
+                    ctx["assignment_start"] = len(ctx["observations"])
+                    ctx["assignment_steps_left"] = 4
                 result.agent = partial.agent
                 ctx["history"].append({"role": agent.name, "action": "handoff",
                     "target": partial.agent.name, "evidence_ids": [], "ms": 0})
+                self.events.emit(agent.name, "handoff", "completed", tool=name,
+                                 target=partial.agent.name, ms=elapsed, evidence_ids=ids,
+                                 summary=f"{agent.name} → {partial.agent.name}")
         return result
 
 
-def investigate(root, question, choose=offline.decide, mode="离线浏览", steps=20):
-    """返回官方 Response；调用方可更换决策源，默认完全离线。"""
+def tool_summary(ctx, role, name, args):
+    """只展示已授权、已解析的相对路径或数字任务号，不发送完整参数与正文。"""
+    labels = {"read_file": "读取文本片段", "inspect_script": "检查静态代码",
+              "plan_checks": "登记原问题核验清单",
+              "inspect_job": "核对任务记录", "inspect_runs": "审计运行记录",
+              "search_text": "检索本岗文本", "search_files": "检索文件属性",
+              "list_directory": "浏览目录元数据", "compare_versions": "核对版本快照",
+              "trace_report": "追踪报告引用", "analyze_impact": "分析变更影响"}
+    if name.startswith("transfer_to_"):
+        return "提交岗位交接"
+    label = labels.get(name, "调用只读工具")
+    for key in ("path", "script", "report"):
+        if key in args:
+            path = tools.project_files.safe_path(ctx["root"], args[key])
+            location = path.relative_to(ctx["root"]).as_posix()
+            return label + " · " + tools.project_files.redact(location)[:120]
+    if name == "inspect_job" and re.fullmatch(r"\d{1,20}(?:_\d{1,20})?", args["job_id"]):
+        return label + " · " + args["job_id"]
+    return label
+
+
+def investigate(root, question, choose=None, mode="模型工具调用", steps=20, on_event=None):
+    if choose is None:
+        raise ValueError("未启用模型调查；CLI 请显式选择 --mode model，Web 请使用 --allow-model 启动并确认发送")
     if not 1 <= steps <= 40:
         raise ValueError("调查预算需在 1 到 40 次决策之间")
-    client = ProjectSwarm(choose)
-    context = agent_state.start(root, question, mode, steps)
-    return client.run(agent=agents.explorer_agent,
-                      messages=[{"role": "user", "content": question}],
-                      context_variables=context)
+    client = ProjectSwarm(choose, on_event)
+    try:
+        return client.run(agent=agents.manager_agent,
+            messages=[{"role": "user", "content": question}],
+            context_variables=agent_state.start(root, question, mode, steps))
+    except Exception as error:
+        if client.context is not None:
+            ctx = client.context
+            ctx["stop"] = "调查中断，已保留已完成步骤"
+            ctx["gaps"].append("后续调查未完成，不能视为完整结论")
+            ctx["answer"] = report.complete_answer(ctx)
+            ctx.update(framework="OpenAI Swarm", messages=client.history[1:])
+            error.context = ctx
+        raise
 
 
-def run(root, question, choose=offline.decide, mode="离线浏览", steps=20):
-    """保留 UI 的字典接口，并保留官方生成的消息以便审计。"""
-    response = investigate(root, question, choose, mode, steps)
+def run(root, question, choose=None, mode="模型工具调用", steps=20, on_event=None):
+    response = investigate(root, question, choose, mode, steps, on_event)
     ctx = response.context_variables
-    ctx["active_agent"] = response.agent.name
-    ctx["framework"] = "OpenAI Swarm"
-    ctx["messages"] = response.messages
+    ctx.update(active_agent=response.agent.name, framework="OpenAI Swarm", messages=response.messages)
     return ctx

@@ -1,0 +1,2 @@
+# 样例日志记录的是原始字节摘要，检出时不能转换为 CRLF。
+examples/** text eol=lf
