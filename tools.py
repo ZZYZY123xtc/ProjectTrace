@@ -11,6 +11,7 @@ import scanner
 import tool_actions as actions
 import project_files
 import deliveries
+import reading
 
 
 # 每项依次为业务函数、用途、必填参数名；通用工具的可选参数在 OPTIONS。
@@ -68,7 +69,7 @@ OPTIONS = {
     "search_files": {"path": ("string", "."), "offset": ("integer", 0),
                      "include_excluded": ("boolean", False), "name": ("string", ""),
                      "extension": ("string", ""), "kind": ("string", "all")},
-    "read_file": {"start": ("integer", 1), "count": ("integer", 40)},
+    "read_file": {"start": ("integer", 1), "count": ("integer", 40), "resume": ("boolean", True)},
     "search_text": {"path": ("string", "."), "include_excluded": ("boolean", False)},
 }
 
@@ -177,6 +178,9 @@ def call_tool(context, role, name, args):
         if name in {"search_text", "search_files", "list_directory", "inspect_runs"}:
             clean.setdefault("path", ".")
         authorize_path(context, role, name, clean)
+        tracked = role == "Code" and name in {"read_file", "inspect_script"}
+        if tracked:
+            file_key, version, clean = reading.plan(context, name, clean)
         function = TOOLS[name][0]
         if name == "search_text":
             data, sources = project_files.search_text(context["root"], clean,
@@ -185,7 +189,19 @@ def call_tool(context, role, name, args):
             data, sources = actions.trace_delivered(context, name, clean)
         else:
             data, sources = function(context["root"], clean)
+        if tracked:
+            if reading.file_version(project_files.safe_path(context["root"], file_key)) != version:
+                raise ValueError("文件在读取期间发生变化，本次结果未采纳，请重新读取")
+            sources = [{**source, "version": version} for source in sources]
         result["evidence_ids"] = register(context, sources)
+        if tracked:
+            if name == "read_file":
+                data["requested_start"] = args.get("start", 1)
+                data["read_start"] = clean.get("start", 1)
+            for output in data.get("outputs", []):
+                output["evidence_ids"] = [eid for eid in result["evidence_ids"]
+                                           if context["evidence"][eid].get("line") == output["line"]]
+            reading.update(context, name, file_key, version, data, result["evidence_ids"])
         result["data"] = data
         result["ok"] = True
     except (ValueError, OSError, RuntimeError, SyntaxError, csv.Error, sqlite3.Error) as error:

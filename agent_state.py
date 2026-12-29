@@ -1,5 +1,6 @@
 """与问法无关的调查状态和最终引用检查。"""
 import re
+from pathlib import PureWindowsPath
 import tools
 
 
@@ -13,6 +14,7 @@ def start(root, question, mode, steps):
                 "assignment_steps_left": 4, "reserve_summary": steps >= 4, "closing": False,
                 "summarizing": False, "summary_attempted": False, "no_progress_rounds": 0,
                 "last_progress": None, "findings": [],
+                "reading": {},
                 "budget_limited": False,
                 "checks": [],
                 "decision_limit": steps,
@@ -24,7 +26,7 @@ def check_items_schema():
     """只允许声明待核验的问题，模型不能提交核验状态、答案或证据。"""
     return {"type": "object", "properties": {
         "question": {"type": "string"},
-        "kind": {"type": "string", "enum": ["job_status", "job_error", "output_success", "other"]},
+        "kind": {"type": "string", "enum": ["job_status", "job_error", "output_success", "static_analysis", "other"]},
         "target": {"type": "string"}},
         "required": ["question", "kind", "target"], "additionalProperties": False}
 
@@ -41,7 +43,14 @@ def validate_checks(ctx, args):
             return "问题与目标必须是有限文本"
         if item["kind"] not in check_items_schema()["properties"]["kind"]["enum"]:
             return "未知核验类型"
-        if item["kind"] != "other" and not re.fullmatch(r"\d{1,20}(?:_\d{1,20})?", item["target"]):
+        if item["kind"] == "static_analysis":
+            try:
+                path = tools.project_files.safe_path(ctx["root"], item["target"])
+                if not path.is_file() or not tools.project_files.readable("Code", path.relative_to(ctx["root"])):
+                    return "静态分析 target 必须是项目内可读代码文件"
+            except (ValueError, OSError):
+                return "静态分析 target 必须是项目内可读代码文件"
+        elif item["kind"] != "other" and not re.fullmatch(r"\d{1,20}(?:_\d{1,20})?", item["target"]):
             return "任务核验必须给出精确任务号"
     return ""
 
@@ -50,6 +59,26 @@ def refresh_checks(ctx):
     """只用 Run 实际 inspect_job 结果中的后端事实核验，清单不接收模型结论。"""
     for item in ctx.get("checks", []):
         item.update(status="未核验", answer="", evidence_ids=[])
+        if item["kind"] == "static_analysis":
+            target = PureWindowsPath(item["target"]).as_posix()
+            progress = ctx.get("reading", {}).get(target, {})
+            for delivery in reversed(ctx["code"]):
+                coverage = next((row for row in delivery.get("coverage", []) if row["path"] == target), None)
+                if coverage is None:
+                    continue
+                if delivery.get("status") != "submitted" or not coverage["complete"] or not progress.get("complete") or coverage["version"] != progress.get("version"):
+                    break
+                findings = [row for row in delivery.get("findings", []) if row.get("origin") == "model"
+                            and row["kind"] == "static_candidate" and not row.get("stale")]
+                ids = [key for row in findings for key in row["evidence_ids"]
+                       if ctx["evidence"].get(key, {}).get("file") == target
+                       and "line" in ctx["evidence"][key]
+                       and ctx["evidence"][key].get("version") == progress["version"]]
+                if ids:
+                    item.update(status="已分析", answer="完整覆盖当前版本并收到带来源的静态分析；模型解释未独立核实，实际运行未核验",
+                                evidence_ids=list(dict.fromkeys(ids)))
+                break
+            continue
         for observation in reversed(ctx["observations"]):
             result = observation["result"]
             if observation["role"] != "Run" or observation["tool"] != "inspect_job" or not result["ok"]:
@@ -69,11 +98,40 @@ def refresh_checks(ctx):
             break
 
 
+def checks_complete(ctx):
+    """分析交付和后端事实核实分别命名，不把静态分析升级为运行事实。"""
+    return bool(ctx.get("checks")) and all(row["status"] in {"已核实", "已分析"} for row in ctx["checks"])
+
+
+def refresh_recovery(ctx):
+    """仅解除已被补查覆盖的自动交回缺口，历史交付和事件仍保留。"""
+    analysed = {PureWindowsPath(row["target"]).as_posix() for row in ctx.get("checks", []) if row["status"] == "已分析"}
+    for index, old in enumerate(ctx["code"]):
+        if not old.get("automatic") or old.get("resolved"):
+            continue
+        paths = {row["path"] for row in old.get("coverage", [])}
+        for new in ctx["code"][index + 1:]:
+            new_paths = {row["path"] for row in new.get("coverage", []) if row["complete"]
+                         and row["version"] == ctx.get("reading", {}).get(row["path"], {}).get("version")}
+            same_task = new.get("task") == old.get("task")
+            covered = paths and paths.issubset(analysed)
+            if new.get("status") == "submitted" and paths and paths.issubset(new_paths) and (same_task or covered):
+                old["resolved"] = True
+                break
+    resolved = {gap for row in ctx["code"] if row.get("resolved") for gap in row["gaps"]}
+    active = {gap for group in (ctx["code"], ctx["runs"], ctx["trace"])
+              for row in group if not row.get("resolved") for gap in row["gaps"]}
+    ctx["gaps"] = [gap for gap in ctx["gaps"] if gap not in resolved or gap in active]
+    if resolved and not any(row.get("automatic") and not row.get("resolved")
+                            for group in (ctx["code"], ctx["runs"], ctx["trace"]) for row in group):
+        ctx["budget_limited"] = False
+
+
 def next_action(ctx):
     """预算或已核验清单决定是否继续，不以文件数量判断调查进度。"""
     if ctx["decisions_left"] <= 0:
         return "local"
-    if ctx.get("checks") and all(item["status"] == "已核实" for item in ctx["checks"]):
+    if checks_complete(ctx):
         return "answer"
     if ctx.get("reserve_summary") and ctx["decisions_left"] == 1:
         return "answer"

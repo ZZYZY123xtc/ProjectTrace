@@ -22,6 +22,9 @@ import tools
 
 class StageTwoTests(unittest.TestCase):
     def setUp(self):
+        backend = patch("r_backend.executable", return_value=None)
+        backend.start()
+        self.addCleanup(backend.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()

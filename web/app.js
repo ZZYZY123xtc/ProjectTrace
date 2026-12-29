@@ -90,7 +90,9 @@ function receiver() {
       }
       else if (role) role.textContent = "调用未完成";
     } else if (event.action === "handoff") {
-      if (role) role.textContent = "已交付 → " + event.target;
+      if (role) role.textContent = (event.target === "Manager"
+        ? event.delivery_status === "partial" ? "已交回（部分成果） → " : "已交回 → "
+        : "已派单 → ") + event.target;
       const target = roleNodes.get(event.target);
       if (target) target.textContent = "已接单";
       $("current").textContent = event.role + " → " + event.target + " · 交接成功";

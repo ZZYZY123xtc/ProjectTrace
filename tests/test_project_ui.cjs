@@ -87,3 +87,13 @@ test("旧项目详情迟到时不覆盖新目录页面", async () => {
   assert.equal(p.get("job-panels").hidden, true);
   assert.equal(vm.runInContext("rows.length", p.context), 0);
 });
+
+test("专业岗交回部分成果时不显示分析完成", async () => {
+  const p = await page();
+  const receive = p.context.receiver();
+  receive({seq: 1, role: "Code", action: "handoff", status: "completed", target: "Manager",
+    delivery_status: "partial", evidence_ids: [], ms: 0, summary: "交回部分成果"});
+  const text = vm.runInContext("roleNodes.get('Code').textContent", p.context);
+  assert.equal(text, "已交回（部分成果） → Manager");
+  assert.equal(text.includes("分析完成"), false);
+});

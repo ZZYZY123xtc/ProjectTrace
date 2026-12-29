@@ -3,6 +3,7 @@ import json
 from openai.types.chat import ChatCompletionMessage
 import project_files
 import deliveries as professional_deliveries
+import reading
 
 
 def tool_message(name, args, number):
@@ -82,6 +83,14 @@ def prepare(history, ctx):
                            for delivery in ctx[key]]
         for item, delivery in zip(deliveries[key], ctx[key]):
             item["findings"] = professional_deliveries.visible(delivery.get("findings", []))
+            item["coverage"] = [{**reading.public(row), "stale":
+                ctx.get("reading", {}).get(row["path"], {}).get("version", row["version"]) != row["version"]}
+                for row in delivery.get("coverage", [])]
+            item["status"] = delivery.get("status", "submitted")
+            item["resolved"] = delivery.get("resolved", False)
+            if item["resolved"]:
+                item["gaps"] = []
+                item["status"] = "历史自动交回，已由补查覆盖；不再作为活动缺口"
         if role == "Trace":
             for item, delivery in zip(deliveries[key], ctx[key]):
                 item["records"] = [{"data": {k: v for k, v in record["data"].items()
@@ -91,6 +100,8 @@ def prepare(history, ctx):
     ids = {key for group in deliveries.values() for item in group for key in item["evidence_ids"]}
     ids.update(key for group in deliveries.values() for item in group
                for finding in item["findings"] for key in finding["evidence_ids"])
+    ids.update(key for group in deliveries.values() for item in group
+               for row in item["coverage"] for output in row["outputs"] for key in output["evidence_ids"])
     if role != "Manager":
         ids.update(key for item in professional_deliveries.visible(professional_deliveries.current(ctx, role)) for key in item["evidence_ids"])
     sources = {key: ctx["evidence"][key] for key in ids if key in ctx["evidence"]}
@@ -98,6 +109,7 @@ def prepare(history, ctx):
     messages.append({"role": "user", "content": "本岗任务及已交付成果 " + json.dumps(
         sanitize({"task": task, "deliveries": deliveries, "sources": sources,
                   "本岗持续成果": professional_deliveries.visible(professional_deliveries.current(ctx, role)) if role != "Manager" else [],
+                  "Code阅读进度": [reading.public(row) for row in ctx.get("reading", {}).values()] if role == "Code" else [],
                   "checks": ctx.get("checks", [])}), ensure_ascii=False)})
     if len(json.dumps(messages, ensure_ascii=False)) > 160000:
         raise ValueError("调查消息超过 160000 字符上限，请缩小范围后重新调查")

@@ -5,6 +5,7 @@ import re
 import project_files
 import lineage
 import deliveries
+import reading
 
 
 def file_summary(observation):
@@ -102,8 +103,13 @@ def delivery_summary(ctx):
         for delivery in ctx.get(key, []):
             ids = [item for item in delivery["evidence_ids"] if item in ctx["evidence"]]
             citations = " ".join(f"[{item}]" for item in ids[:8])
-            lines.append(f"- {role} 已交付：{delivery['summary']} {citations}".rstrip())
-            for finding in delivery.get("findings", []):
+            stale = any(ctx.get("reading", {}).get(row["path"], {}).get("version", row["version"]) != row["version"]
+                        for row in delivery.get("coverage", []))
+            state = "历史交回（文件已变更，不能作为当前版本结论）" if stale else "已交回"
+            if delivery.get("resolved") and not stale:
+                state = "历史自动交回（已由补查覆盖）"
+            lines.append(f"- {role} {state}：{delivery['summary']} {citations}".rstrip())
+            for finding in deliveries.visible(delivery.get("findings", []), 80):
                 sources = " ".join(f"[{key}]" for key in finding["evidence_ids"] if key in ctx["evidence"])
                 lines.append(f"  {finding['kind']}：{finding['conclusion']} {sources}")
             for record in delivery["records"]:
@@ -121,6 +127,20 @@ def delivery_summary(ctx):
     return project_files.redact(text)
 
 
+def code_summary(ctx):
+    """直接呈现本地工具提取的声明输出和覆盖状态，不依赖模型成功交付。"""
+    lines = []
+    for row in ctx.get("reading", {}).values():
+        lines.append("- " + reading.describe(row))
+        for output in row["outputs"]:
+            target = output.get("path") or "未解析表达式：" + (output.get("expression") or "未指定目标")
+            sources = " ".join(f"[{key}]" for key in output["evidence_ids"] if key in ctx["evidence"])
+            lines.append(f"  声明输出 {target} · 第 {output['line']} 行 · {output.get('function', '')} {sources}")
+        if row["inspection_complete"] and not row["outputs"]:
+            lines.append("  本地完整扫描未发现受支持的静态输出语句；不排除未支持或间接写出方式。")
+    return project_files.redact("\n代码检查范围与声明输出（实际生成情况未核验）\n" + "\n".join(lines)) if lines else ""
+
+
 def partial_delivery(ctx, role, reason):
     """限额到达时仅交回本次派单的成功观察，通过正常交付函数保存。"""
     records = [obs["result"] for obs in ctx["observations"][ctx["assignment_start"]:]
@@ -128,6 +148,9 @@ def partial_delivery(ctx, role, reason):
     ids = list(dict.fromkeys(item for record in records for item in record["evidence_ids"]))[:40]
     findings = [line for record in records for line in result_findings(record)]
     summary = deliveries.summary(ctx, role) or " ".join(dict.fromkeys(findings)) or f"已取得 {len(records)} 次工具观察，尚未形成完整结论"
+    if role == "Code":
+        coverage = "\n".join(reading.describe(row) for row in reading.current(ctx))
+        summary = coverage + "\n" + summary if coverage else summary
     return {"summary": project_files.redact(summary)[:1800], "evidence_ids": ids,
             "gaps": [reason + "；本次为部分交付，未核验部分不能视为完成"]}
 
@@ -137,10 +160,10 @@ def check_summary(ctx):
     lines = []
     for item in ctx.get("checks", []):
         ids = [key for key in item["evidence_ids"] if key in ctx["evidence"]]
-        verified = item["status"] == "已核实" and bool(ids)
-        answer = item["answer"] if verified else "尚无匹配的结构化核验结果"
+        verified = item["status"] in {"已核实", "已分析"} and bool(ids)
+        answer = item["answer"] if verified else ("未提供自动核验器，不能据此判定回答无效" if item["kind"] == "other" else "尚无匹配的结构化核验结果")
         sources = " ".join(f"[{key}]" for key in ids)
-        lines.append(f"- {item['question']}：{'已核实' if verified else '未核验'}；{answer} {sources}".rstrip())
+        lines.append(f"- {item['question']}：{item['status'] if verified else '未核验'}；{answer} {sources}".rstrip())
     return project_files.redact("原问题核验清单\n" + "\n".join(lines)) if lines else ""
 
 
@@ -153,18 +176,18 @@ def complete_answer(ctx, text=""):
         checks = check_summary(ctx)
         if checks:
             gaps = list(dict.fromkeys(ctx.get("gaps", [])))
-            return checks + ("\n缺口：" + "；".join(gaps) if gaps else "")
+            return checks + code_summary(ctx) + ("\n缺口：" + "；".join(gaps) if gaps else "")
         delivered = delivery_summary(ctx)
         if delivered:
             gaps = list(dict.fromkeys(ctx.get("gaps", [])))
-            return delivered + ("\n缺口：" + "；".join(gaps) if gaps else "")
+            return delivered + code_summary(ctx) + ("\n缺口：" + "；".join(gaps) if gaps else "")
         if inventory:
             listing = "\n\n".join(file_summary(obs) for obs in searches)
             return listing + "\n仅有文件清单，不能确认执行顺序，缺少运行记录。"
         fallback = evidence_summary(ctx)
         if ctx.get("gaps"):
             fallback += "\n缺口：" + "；".join(ctx["gaps"])
-        return fallback
+        return fallback + code_summary(ctx)
     invalid = re.findall(r"\[(E\d{4,})\]", text)
     invalid = [key for key in invalid if key not in ctx["evidence"]]
     if invalid:
@@ -176,6 +199,7 @@ def complete_answer(ctx, text=""):
         text += "\n\n来源位置见下方证据索引；运行历史、数据来源和科研解释仍需结合这些资料核实。"
     if ctx.get("checks"):
         text += "\n\n" + check_summary(ctx)
+    text += code_summary(ctx)
     return text
 
 

@@ -13,6 +13,7 @@ import model_messages
 import tools
 import report
 import deliveries
+import reading
 from events import ClientDisconnected, event_sink
 
 
@@ -44,8 +45,11 @@ def guard(agent, name, args, ctx):
     if ctx["handoffs_left"] <= 0:
         return "交接次数已达上限"
     if agent.name == "Manager":
-        if set(args) != {"question", "scope"}:
-            return "派单必须且只能包含 question 和 scope"
+        allowed = {"question", "scope", "read_mode"} if name == "transfer_to_code" else {"question", "scope"}
+        if not {"question", "scope"}.issubset(args) or set(args) - allowed:
+            return "派单必须包含 question 和 scope；Code 可额外指定 read_mode"
+        if "read_mode" in args and args["read_mode"] not in ("whole", "fragment"):
+            return "read_mode 只能是 whole 或 fragment"
         if any(type(value) is not str or not value.strip() or len(value) > 1000 for value in args.values()):
             return "派单问题和范围必须为有限非空文本"
         try:
@@ -62,17 +66,21 @@ def guard(agent, name, args, ctx):
     else:
         if not {"summary", "evidence_ids", "gaps"}.issubset(args) or set(args) - {"summary", "evidence_ids", "gaps", "findings"}:
             return "交付必须包含 summary、evidence_ids、gaps；可附加 findings"
-        if type(args["summary"]) is not str or not args["summary"].strip() or len(args["summary"]) > 2000:
-            return "交付摘要必须为有限非空文本"
+        if type(args["summary"]) is not str or not args["summary"].strip():
+            return "summary 必须为非空字符串"
+        if len(args["summary"]) > 2000:
+            return f"summary 超过 2000 字符（当前 {len(args['summary'])}）；请压缩摘要，将详细分析分项放入 findings"
         for key in ("evidence_ids", "gaps"):
-            if type(args[key]) is not list or len(args[key]) > 40 or any(type(v) is not str or len(v) > 1000 for v in args[key]):
-                return "引用和缺证必须为有限字符串列表"
-        owned = {key for obs in ctx["observations"][ctx["assignment_start"]:]
-                 if obs["role"] == agent.name and obs["result"]["ok"]
-                 for key in obs["result"]["evidence_ids"]}
-        if agent.name == "Trace":
-            owned.update(key for group in (ctx["code"], ctx["runs"]) for delivery in group
-                         for key in delivery["evidence_ids"])
+            if type(args[key]) is not list:
+                return f"{key} 必须为字符串数组"
+            if len(args[key]) > 40:
+                return f"{key} 最多 40 项（当前 {len(args[key])}）；请选择关键引用或合并缺口"
+            for index, value in enumerate(args[key]):
+                if type(value) is not str:
+                    return f"{key}[{index}] 必须为字符串"
+                if len(value) > 1000:
+                    return f"{key}[{index}] 超过 1000 字符（当前 {len(value)}）"
+        owned = deliveries.owned_ids(ctx, agent.name)
         cited = set(re.findall(r"\[(E\d{4,})\]", args["summary"]))
         if not (set(args["evidence_ids"]) | cited).issubset(owned):
             return "不能提交未由本岗取得的证据编号"
@@ -105,13 +113,15 @@ class ProjectSwarm(Swarm):
         self.context, self.history = ctx, history
         ctx["active_agent"] = agent.name
         agent_state.refresh_checks(ctx)
+        agent_state.refresh_recovery(ctx)
         action = agent_state.next_action(ctx)
-        checked = bool(ctx.get("checks")) and all(item["status"] == "已核实" for item in ctx["checks"])
+        checked = agent_state.checks_complete(ctx)
         ctx["closing"] = action == "answer" and agent.name == "Manager"
         specialist = agent.name != "Manager"
-        progress = len([row for row in deliveries.current(ctx, agent.name) if row["kind"] != "unknown"])
+        progress = (len([row for row in deliveries.current(ctx, agent.name) if row["kind"] != "unknown"]),
+                    sum(end - start + 1 for row in ctx.get("reading", {}).values() for start, end in row["ranges"]))
         if specialist and ctx.get("last_progress") is not None:
-            ctx["no_progress_rounds"] = ctx.get("no_progress_rounds", 0) + 1 if progress <= ctx["last_progress"] else 0
+            ctx["no_progress_rounds"] = ctx.get("no_progress_rounds", 0) + 1 if progress == ctx["last_progress"] else 0
         ctx["last_progress"] = progress if specialist else None
         ctx["summarizing"] = bool(specialist and (
             ctx.get("assignment_steps_left", 4) <= 0 or ctx.get("no_progress_rounds", 0) >= 2
@@ -121,12 +131,14 @@ class ProjectSwarm(Swarm):
             ctx["stop"] = "决策预算已耗尽（达到次数上限），调查未完成"
             self.events.emit(agent.name, "budget", "exhausted", summary=ctx["stop"])
             if agent.name != "Manager":
+                ctx["automatic_delivery"] = True
                 message = model_messages.tool_message("transfer_to_manager",
                     report.partial_delivery(ctx, agent.name, "调查预算耗尽"), len(history))
             else:
                 ctx["answer"] = report.complete_answer(ctx)
                 message = ChatCompletionMessage(role="assistant", content=ctx["answer"])
         elif return_early:
+            ctx["automatic_delivery"] = not checked
             reason = "原问题清单已核实" if checked else (
                 "为 Manager 预留最后一次汇总决策" if action == "answer" else "成果整理未能有效交付，使用已保存成果")
             ctx["budget_limited"] = not checked or ctx.get("budget_limited", False)
@@ -175,6 +187,7 @@ class ProjectSwarm(Swarm):
                         role="assistant", content=ctx["answer"]))])
                 if ctx["summarizing"]:
                     ctx["budget_limited"] = True
+                    ctx["automatic_delivery"] = True
                     ctx["failure"] = getattr(error, "detail", {})
                     message = model_messages.tool_message("transfer_to_manager",
                         report.partial_delivery(ctx, agent.name, "成果整理请求失败，保留已保存发现"), len(history))
@@ -206,6 +219,10 @@ class ProjectSwarm(Swarm):
                 ctx["stop"] = "调查完成，部分内容待核实" if warning or ctx["gaps"] else "调查完成"
                 if (ctx["closing"] and not checked) or ctx.get("budget_limited"):
                     ctx["stop"] = "决策预算收尾，已汇总现有成果，调查未完成"
+                if any(not row["complete"] and row["read_mode"] == "whole" for row in ctx.get("reading", {}).values()):
+                    ctx["stop"] = "调查未完成，仍有脚本未完整覆盖；已交回部分成果"
+                elif checked and all(row["kind"] == "static_analysis" for row in ctx["checks"]) and not warning and not ctx.get("budget_limited"):
+                    ctx["stop"] = "静态代码分析已完成；实际运行与文件生成情况未核验"
                 message = ChatCompletionMessage(role="assistant", content=ctx["answer"])
         self.batch_error = self.check_calls(message, agent, ctx) if message.tool_calls else ""
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
@@ -234,6 +251,12 @@ class ProjectSwarm(Swarm):
             args = {} if self.batch_error else json.loads(call.function.arguments)
             key = (agent.name, name, json.dumps(args, sort_keys=True))
             reason = self.batch_error or guard(agent, name, args, ctx)
+            if not reason and agent.name == "Code" and name in {"read_file", "inspect_script"}:
+                try:
+                    _, version, effective = reading.plan(ctx, name, tools.validate(agent.name, name, args))
+                    key = (agent.name, name, json.dumps(effective, sort_keys=True), version)
+                except (ValueError, OSError) as error:
+                    reason = str(error)
             if not reason and not name.startswith("transfer_to_") and self.seen.get(key) == len(ctx["evidence"]):
                 reason = "重复动作且无新证据，请修改调查范围或交回缺证"
             if reason:
@@ -242,7 +265,7 @@ class ProjectSwarm(Swarm):
                 ctx["history"].append({"role": agent.name, "tool": "拒绝", "status": "失败", "ms": 0, "evidence_ids": []})
                 self.events.emit(agent.name, "tool", "failed",
                                  tool=name if name in tools.TOOLS else "拒绝",
-                                 summary="调用被拒绝，本次未执行；请纠正参数或交回缺证")
+                                 summary="调用被拒绝：" + tools.project_files.redact(reason))
                 continue
             target = name.removeprefix("transfer_to_")
             repeated = agent.name == "Manager" and name.startswith("transfer_to_") and bool(ctx[target if target != "run" else "runs"])
@@ -261,14 +284,24 @@ class ProjectSwarm(Swarm):
             data = json.loads(partial.messages[0]["content"])
             ok = bool(partial.agent) if name.startswith("transfer_to_") else data.get("ok", False)
             ids = data.get("evidence_ids", [])
+            tool_payload = data.get("data")
+            progress_info = tool_payload.get("reading_progress") if isinstance(tool_payload, dict) else None
+            completion_summary = "已完成本次调用" if ok else "工具未完成，详情保留在本地调查记录"
+            if progress_info:
+                completion_summary = tools.project_files.redact(reading.describe(progress_info))
             self.events.emit(agent.name, "tool", "completed" if ok else "failed", tool=name,
                              ms=elapsed, evidence_ids=ids,
-                             summary="已完成本次调用" if ok else "工具未完成，详情保留在本地调查记录")
+                             summary=completion_summary)
             self.seen[key] = len(ctx["evidence"])
             result.messages.extend(partial.messages)
             result.context_variables.update(partial.context_variables)
             agent_state.refresh_checks(ctx)
             if partial.agent:
+                if agent.name != "Manager":
+                    delivery = ctx[{"Code": "code", "Run": "runs", "Trace": "trace"}[agent.name]][-1]
+                    delivery["automatic"] = ctx.pop("automatic_delivery", False)
+                    agent_state.refresh_checks(ctx)
+                    agent_state.refresh_recovery(ctx)
                 ctx["handoffs_left"] -= 1
                 if repeated:
                     ctx["returns_left"] -= 1
@@ -283,7 +316,9 @@ class ProjectSwarm(Swarm):
                     "target": partial.agent.name, "evidence_ids": [], "ms": 0})
                 self.events.emit(agent.name, "handoff", "completed", tool=name,
                                  target=partial.agent.name, ms=elapsed, evidence_ids=ids,
-                                 summary=f"{agent.name} → {partial.agent.name}")
+                                 summary=f"{agent.name} → {partial.agent.name}",
+                                 delivery_status=(ctx[{"Code": "code", "Run": "runs", "Trace": "trace"}[agent.name]][-1]["status"]
+                                                  if agent.name != "Manager" else "assigned"))
         return result
 
 

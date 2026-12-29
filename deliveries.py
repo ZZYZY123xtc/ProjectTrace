@@ -1,6 +1,7 @@
 """专业岗的持续成果：事实候选和模型分析分开保存，不把结构校验当作语义证明。"""
 import re
 import project_files
+import reading
 
 
 KINDS = {"Code": "static_candidate", "Run": "execution_record", "Trace": "reference_candidate"}
@@ -16,7 +17,7 @@ def finding_schema():
 
 def current(ctx, role):
     return [item for item in ctx.get("findings", [])
-            if item["role"] == role and item["assignment"] == len(ctx["task"])]
+            if item["role"] == role and item["assignment"] == len(ctx["task"]) and not item.get("stale")]
 
 
 def owned_ids(ctx, role):
@@ -24,6 +25,13 @@ def owned_ids(ctx, role):
            if obs["role"] == role and obs["result"]["ok"] for key in obs["result"]["evidence_ids"]}
     if role == "Trace":
         ids.update(key for group in (ctx["code"], ctx["runs"]) for item in group for key in item["evidence_ids"])
+    if role == "Code":
+        scope = ctx["root"] / (ctx["task"][-1]["scope"] if ctx["task"] else ".")
+        for row in ctx.get("reading", {}).values():
+            if (ctx["root"] / row["path"]).is_relative_to(scope):
+                ids.update(row["evidence_ids"])
+        ids = {key for key in ids if not ctx["evidence"].get(key, {}).get("version") or
+               ctx.get("reading", {}).get(ctx["evidence"][key]["file"], {}).get("version") == ctx["evidence"][key]["version"]}
     return ids
 
 
@@ -81,6 +89,10 @@ def capture(ctx, role, name, result):
             if row.get("path"):
                 add(f"静态候选：{data['script']} 第 {row['line']} 行声明 {row.get('role', row['type'])} "
                     f"{row['path']}；不证明实际执行。", [{"file": data["script"], "line": row["line"]}])
+            elif row.get("role") == "输出":
+                add(f"未解析输出：{data['script']} 第 {row['line']} 行 {row.get('function', '')} 的目标为 "
+                    f"{row.get('expression') or '未指定路径'}；静态表达式，无法确定文件名。",
+                    [{"file": data["script"], "line": row["line"]}])
     elif name == "inspect_runs":
         for row in data["records"]:
             command = row.get("command") or {}
@@ -108,7 +120,7 @@ def summary(ctx, role):
 
 def visible(items, limit=20):
     """上下文优先保留专业岗分析，再补工具事实；完整成果仍在本机。"""
-    return sorted(items, key=lambda item: item.get("origin") != "model")[:limit]
+    return sorted((item for item in items if not item.get("stale")), key=lambda item: item.get("origin") != "model")[:limit]
 
 
 def validate_delivery(ctx, role, args):
@@ -117,6 +129,9 @@ def validate_delivery(ctx, role, args):
     reason = validate_findings(ctx, role, findings)
     if reason:
         return reason
+    if role == "Code" and any(not row["complete"] and row["read_mode"] == "whole"
+                               for row in reading.current(ctx, args["evidence_ids"])) and not args["gaps"]:
+        return "整文件分析尚未覆盖末尾；请 inspect_script 完整扫描、从 next_start 续读，或在 gaps 明确部分交付"
     if any(gap.strip() for gap in args["gaps"]):
         return ""
     if findings and all(item["kind"] == "unknown" for item in findings):

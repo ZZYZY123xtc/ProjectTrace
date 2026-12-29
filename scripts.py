@@ -11,6 +11,7 @@ from pathlib import Path
 
 import scanner
 import project_files
+import r_backend
 
 
 R_FILES = {
@@ -19,6 +20,8 @@ R_FILES = {
     "read.delim": ("输入", 0, "file"), "readRDS": ("输入", 0, "file"),
     "write.csv": ("输出", 1, "file"), "write.table": ("输出", 1, "file"),
     "saveRDS": ("输出", 1, "file"), "ggsave": ("输出", 0, "filename"),
+    "save": ("输出", 99, "file"),
+    "png": ("输出", 0, "filename"), "pdf": ("输出", 0, "file"),
 }
 
 
@@ -149,6 +152,43 @@ def parse_r(text):
                                 "path": path, "expression": expression_text[:400],
                                 "uncertain": uncertain or path is None, "issues": issues})
         result["issues"].extend(f"第 {line} 行 {issue}" for issue in issues)
+    return result
+
+
+def inspect_r(text):
+    """优先使用官方语法解析，保持现有静态候选格式和 Python 回退。"""
+    calls, reason = r_backend.parse(text)
+    if calls is None:
+        result = parse_r(text)
+        result["backend"] = "python"
+        result["backend_note"] = reason
+        if not reason.startswith("未发现 Rscript"):
+            result["complete"] = False
+            result["issues"].append(reason)
+        return result
+    result = {"files": [], "issues": [], "backend": "r",
+              "backend_note": "R 官方语法解析；目标表达式未执行", "complete": True,
+              "assumptions": ["相对路径按项目根解释；函数可能被重定义；声明输出不代表实际生成"]}
+    changed_directory = any(row["function"] == "setwd" for row in calls)
+    for row in calls:
+        name = row["function"]
+        if name not in R_FILES:
+            continue
+        path = candidate(row["literal"]) if row["literal"] and not changed_directory else None
+        expression = row["expression"]
+        if row["directory_expression"]:
+            path = candidate(posixpath.join(row["directory"], row["literal"])) if (
+                row["directory"] and row["literal"] and not changed_directory) else None
+            expression = "filename=" + expression + ", path=" + row["directory_expression"]
+        issues = []
+        if path is None:
+            issues.append("动态表达式、未知工作目录或非项目内相对路径，未解析")
+        if row["context"]:
+            issues.append("位于控制流或函数体，是否执行未核验")
+        result["files"].append({"line": row["line"], "function": name,
+            "role": R_FILES[name][0], "path": path, "expression": expression[:400],
+            "uncertain": bool(issues), "issues": issues})
+        result["issues"].extend(f"第 {row['line']} 行 {issue}" for issue in issues)
     return result
 
 

@@ -6,6 +6,7 @@ from swarm.types import Result
 import tools
 import agent_state
 import deliveries
+import reading
 
 
 def invoke(context_variables, name, args):
@@ -31,9 +32,9 @@ def list_directory(context_variables, path: str = ".", offset: int = 0):
     return invoke(context_variables, "list_directory", {"path": path, "offset": offset})
 
 
-def read_file(path: str, context_variables, start: int = 1, count: int = 40):
-    """阅读有行号的脱敏文本片段，未读完时用 next_start 继续。"""
-    return invoke(context_variables, "read_file", {"path": path, "start": start, "count": count})
+def read_file(path: str, context_variables, start: int = 1, count: int = 40, resume: bool = True):
+    """按需阅读片段。整文件任务 start=1 默认续读未读位置；明确重看用 resume=false。"""
+    return invoke(context_variables, "read_file", {"path": path, "start": start, "count": count, "resume": resume})
 
 
 def search_text(query: str, context_variables, path: str = ".", include_excluded: bool = False):
@@ -58,7 +59,7 @@ def inspect_runs(context_variables, path: str = "."):
 
 
 def inspect_script(script: str, context_variables):
-    """按项目相对路径检查脚本结构。"""
+    """本地扫描完整脚本，返回输入输出、行号、覆盖范围；不发送整份源码、不执行脚本。"""
     return invoke(context_variables, "inspect_script", {"script": script})
 
 
@@ -73,15 +74,17 @@ def analyze_impact(script: str, context_variables, preview: bool = False):
 
 
 
-def dispatch(ctx, target, question, scope):
+def dispatch(ctx, target, question, scope, read_mode=None):
     """登记任务，交给官方 Swarm 执行真实交接。"""
     ctx["task"].append({"role": target, "question": question, "scope": scope})
+    if read_mode is not None:
+        ctx["task"][-1]["read_mode"] = read_mode
     return Result(agent=AGENTS[target], value=json.dumps({"task": ctx["task"][-1]}, ensure_ascii=False))
 
 
-def transfer_to_code(question: str, scope: str, context_variables):
-    """派 Code 调查具体问题和相对目录范围。"""
-    return dispatch(context_variables, "Code", question, scope)
+def transfer_to_code(question: str, scope: str, context_variables, read_mode: str = "whole"):
+    """派 Code。整脚本用途/输入输出/流程用 whole；只问某几行用 fragment。"""
+    return dispatch(context_variables, "Code", question, scope, read_mode)
 
 
 def transfer_to_run(question: str, scope: str, context_variables):
@@ -118,7 +121,7 @@ def record_findings(findings: list, context_variables):
 
 
 def transfer_to_manager(summary: str, evidence_ids: list, gaps: list, context_variables, findings: list = None):
-    """交付本岗结论、已登记引用和缺证，不能覆写其他岗位。"""
+    """交付本岗结论；summary 非空且最多2000字符，evidence_ids/gaps 各最多40个字符串，每项最多1000字符。详细分析用 findings 分项提交。"""
     ctx = context_variables
     role = ctx["active_agent"]
     reason = deliveries.validate_delivery(ctx, role, {"summary": summary, "evidence_ids": evidence_ids,
@@ -127,15 +130,20 @@ def transfer_to_manager(summary: str, evidence_ids: list, gaps: list, context_va
         return json.dumps({"ok": False, "error": reason}, ensure_ascii=False)
     if findings:
         deliveries.store(ctx, role, findings)
+    gaps = gaps.copy()
+    coverage = reading.current(ctx, evidence_ids) if role == "Code" else []
+    gaps.extend(reading.describe(row) for row in coverage if not row["complete"] and row["read_mode"] == "whole")
     # 兼容已存在的摘要交付；模型解释始终带来源及分析标记，不冒充自动核验事实。
-    if any("line" in ctx["evidence"].get(key, {}) for key in evidence_ids) and not deliveries.current(ctx, role):
+    if any("line" in ctx["evidence"].get(key, {}) for key in evidence_ids) and not any(
+            row.get("origin") == "model" for row in deliveries.current(ctx, role)):
         deliveries.store(ctx, role, [{"kind": deliveries.KINDS[role], "conclusion": summary,
                                      "evidence_ids": evidence_ids}])
     records = [obs["result"] for obs in ctx["observations"][ctx["assignment_start"]:]
                if obs["role"] == role and obs["result"]["ok"]]
     delivery = {"summary": summary, "evidence_ids": evidence_ids, "gaps": gaps,
                 "records": records, "task": ctx["task"][-1],
-                "findings": deliveries.current(ctx, role), "status": "partial" if gaps else "submitted"}
+                "findings": deliveries.current(ctx, role), "coverage": coverage,
+                "status": "partial" if gaps else "submitted"}
     ctx[{"Code": "code", "Run": "runs", "Trace": "trace"}[role]].append(delivery)
     ctx["gaps"].extend(gaps)
     return Result(agent=manager_agent, value=json.dumps(
@@ -158,6 +166,10 @@ manager_agent = Agent(name="Manager", instructions=COMMON +
     "按问题动态派 Code、Run、Trace，每次给具体 question 和 scope 相对目录，缺证可补查一次。"
     "不要求全员参与。收到成果后先判断能否回答原问题；可选的上游原因、其他任务、"
     "版本和报告核验作为未核验项，不为消除所有缺口继续派单。"
+    "只问代码声明的输出、用途或流程时由 Code 静态分析，不因缺少运行日志派 Run 或 Trace。"
+    "整文件分析派单 read_mode=whole；明确只看指定行时 read_mode=fragment。交回不等于分析完成。"
+    "静态代码用途、输入输出和流程用 plan_checks 的 static_analysis，target 填明确项目相对代码文件路径；"
+    "它只表示完整阅读并交付静态分析，不验证模型解释正确或实际运行。未知版本采用、运行成功等不能用此类型。"
     "多部分问题先用 plan_checks 完整拆题，job_status=任务状态、job_error=运行直接报错、"
     "output_success=残留产物能否证明成功；target 为具体任务号。更深的根因、代码用途、"
     "报告来源等问题必须用 other，不能冒充已支持的核验类型。不要遗漏原问题以提前收尾。"
@@ -166,6 +178,10 @@ manager_agent = Agent(name="Manager", instructions=COMMON +
     parallel_tool_calls=False)
 code_agent = Agent(name="Code", instructions=COMMON +
     "只读代码配置和代码版本差异，交付静态流程依赖及证据。不读日志，不判断运行成功。"
+    "整份脚本用途、输入输出或流程优先调用 inspect_script，本地扫描完整脚本后直接列出 outputs。"
+    "分段阅读必须检查 reading_progress，从 next_start 续读；未到末尾不得声称清单完整。"
+    "补查先使用同版本的阅读进度和已有输出，不从头重复读。只问某几行则按需 read_file，"
+    "不要强制整文件解析。动态输出保留 expression，说明未解析；静态声明不代表文件实际生成。"
     "必须用 transfer_to_manager 交付，不可直接结束。",
     functions=[list_directory, search_files, read_file, search_text, inspect_script,
                compare_versions, record_findings, transfer_to_manager], parallel_tool_calls=False)

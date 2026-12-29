@@ -26,12 +26,13 @@ def compare_versions(root, args):
 def inspect_script(root, args):
     """提取脚本结构和行号，省略字符串常量及完整命令参数。"""
     name = args["script"]
-    text = "\n".join(project_files.text_lines(root, name))
+    lines = project_files.text_lines(root, name)
+    text = "\n".join(lines)
     suffix = project_files.safe_path(root, name).suffix.lower()
     if suffix == ".py":
         parsed = scripts.parse_python(text)
     elif suffix == ".r":
-        parsed = scripts.parse_r(text)
+        parsed = scripts.inspect_r(text)
     elif suffix in (".sh", ".bash", ".sbatch", ".slurm"):
         parsed = scripts.parse_shell(text)
     else:
@@ -47,7 +48,14 @@ def inspect_script(root, args):
                     item[key] = row[key]
             items.append(item)
             sources.append({"file": name, "line": row["line"]})
-    return {"script": name, "items": items, "issues": parsed.get("issues", []),
+    outputs = [item.copy() for item in items if item.get("role") == "输出"]
+    complete = parsed.get("complete", True) and not any("未闭合" in issue for issue in parsed.get("issues", []))
+    return {"script": name, "items": items, "outputs": outputs,
+            "coverage": {"mode": "whole_file", "total_lines": len(lines), "complete": complete,
+                         "note": "本地扫描整份脚本，仅提取受支持的静态调用；不执行脚本"},
+            "backend": parsed.get("backend", "python"),
+            "backend_note": parsed.get("backend_note", "Python 静态扫描"),
+            "issues": parsed.get("issues", []),
             "assumptions": parsed.get("assumptions", ["静态候选，工作目录暂按项目根解释"])}, sources
 
 

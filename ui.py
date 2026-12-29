@@ -16,6 +16,7 @@ import model_messages
 import project_files
 import report
 import tools
+import reading
 from events import ClientDisconnected, event_sink
 
 
@@ -133,7 +134,7 @@ def public_record(ctx, events=None):
     """仅投影用户所需字段；源码、日志、消息和岗位内部成果只保留在本地。"""
     sources = {}
     for key, source in ctx["evidence"].items():
-        item = {field: source[field] for field in ("file", "line", "kind", "snapshot", "count", "complete") if field in source}
+        item = {field: source[field] for field in ("file", "line", "kind", "snapshot", "count", "complete", "version") if field in source}
         if "file" in item:
             path = PureWindowsPath(item["file"])
             if path.anchor or ".." in path.parts or ":" in item["file"]:
@@ -157,6 +158,7 @@ def public_record(ctx, events=None):
             "events": list(events.records) if events is not None else [],
             "failure": failure,
             "checks": model_messages.sanitize(ctx.get("checks", [])),
+            "reading": model_messages.sanitize({key: reading.public(row) for key, row in ctx.get("reading", {}).items()}),
             "evidence": sources, "gaps": model_messages.sanitize(ctx.get("gaps", [])),
             "conflicts": model_messages.sanitize(ctx.get("conflicts", []))}
 
